@@ -84,10 +84,9 @@ pub fn parse_guest_attribute_ed25519_key(json_text: &str) -> Option<String> {
         .and_then(|i| i.as_array())
     {
         arr.iter().collect()
-    } else if let Some(arr) = data.get("items").and_then(|i| i.as_array()) {
-        arr.iter().collect()
     } else {
-        return None;
+        let arr = data.get("items").and_then(|i| i.as_array())?;
+        arr.iter().collect()
     };
     for item in items {
         let ns = item.get("namespace").and_then(|v| v.as_str());

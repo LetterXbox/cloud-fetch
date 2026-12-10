@@ -5,7 +5,6 @@ edition = "2021"
 license = "MIT"
 description = "On-demand ephemeral multi-worker cloud script runner with RAM-only secrets and out-of-band SSH host-key verification"
 repository = "https://github.com/LetterXbox/cloud-fetch"
-homepage = "https://github.com/LetterXbox/cloud-fetch"
 readme = "README.md"
 keywords = ["gcp", "spot", "ephemeral", "ssh", "cli"]
 categories = ["command-line-utilities", "development-tools"]
