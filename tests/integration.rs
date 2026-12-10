@@ -395,8 +395,9 @@ fn test_pull_tar_script_and_local_extraction_enforcement() {
     std::os::unix::fs::symlink(&outside, root.join("leak.csv")).unwrap();
 
     let patterns = vec!["*.csv".to_string(), "sub".to_string(), "runs/**/sub/*.csv".to_string()];
+    let canon_root = fs::canonicalize(&root).unwrap();
     let spec = serde_json::json!({
-        "root": root.to_string_lossy(),
+        "root": canon_root.to_string_lossy(),
         "patterns": patterns,
         "excludeRelPaths": ["secret_copy.csv"],
     })
