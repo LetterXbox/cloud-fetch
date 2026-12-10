@@ -8,10 +8,10 @@ use chrono::{Duration as ChronoDuration, Utc};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde_json::{json, Value};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -143,62 +143,87 @@ pub fn parse_serial_ed25519_host_key(serial_text: &str) -> Option<String> {
 pub fn ensure_ssh_keypair(key_path: &Path, comment: &str) -> Result<String, String> {
     let _lock = ssh_key_lock(key_path)?;
     let pub_path = PathBuf::from(format!("{}.pub", key_path.display()));
-    if !key_path.exists() {
-        if let Some(parent) = key_path.parent() {
-            if !parent.exists() {
-                fs::create_dir_all(parent).map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-                    .map_err(|e| format!("failed chmod {}: {e}", parent.display()))?;
+    match fs::symlink_metadata(key_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = key_path.parent() {
+                if !parent.exists() {
+                    fs::create_dir_all(parent).map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+                    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                        .map_err(|e| format!("failed chmod {}: {e}", parent.display()))?;
+                }
             }
+            let tmp_dir = tempfile::Builder::new()
+                .prefix("cloud-fetch-keygen-")
+                .tempdir_in(key_path.parent().unwrap_or_else(|| Path::new("/tmp")))
+                .map_err(|e| format!("failed creating keygen temp dir: {e}"))?;
+            let tmp_priv = tmp_dir.path().join("key");
+            let tmp_pub = tmp_dir.path().join("key.pub");
+            let status = Command::new("ssh-keygen")
+                .args([
+                    "-q",
+                    "-t",
+                    "ed25519",
+                    "-N",
+                    "",
+                    "-C",
+                    comment,
+                    "-f",
+                    &tmp_priv.to_string_lossy(),
+                ])
+                .status()
+                .map_err(|e| format!("failed running ssh-keygen: {e}"))?;
+            if !status.success() {
+                return Err("ssh-keygen failed".to_string());
+            }
+            let priv_bytes = fs::read(&tmp_priv).map_err(|e| format!("failed reading generated key: {e}"))?;
+            let pub_bytes = fs::read(&tmp_pub).map_err(|e| format!("failed reading generated pubkey: {e}"))?;
+            write_bytes_atomic(key_path, &priv_bytes, 0o600)?;
+            write_bytes_atomic(&pub_path, &pub_bytes, 0o644)?;
         }
-        let tmp_dir = tempfile::Builder::new()
-            .prefix("cloud-fetch-keygen-")
-            .tempdir_in(key_path.parent().unwrap_or_else(|| Path::new("/tmp")))
-            .map_err(|e| format!("failed creating keygen temp dir: {e}"))?;
-        let tmp_priv = tmp_dir.path().join("key");
-        let tmp_pub = tmp_dir.path().join("key.pub");
-        let status = Command::new("ssh-keygen")
-            .args([
-                "-q",
-                "-t",
-                "ed25519",
-                "-N",
-                "",
-                "-C",
-                comment,
-                "-f",
-                &tmp_priv.to_string_lossy(),
-            ])
-            .status()
-            .map_err(|e| format!("failed running ssh-keygen: {e}"))?;
-        if !status.success() {
-            return Err("ssh-keygen failed".to_string());
-        }
-        let priv_bytes = fs::read(&tmp_priv).map_err(|e| format!("failed reading generated key: {e}"))?;
-        let pub_bytes = fs::read(&tmp_pub).map_err(|e| format!("failed reading generated pubkey: {e}"))?;
-        write_bytes_atomic(key_path, &priv_bytes, 0o600)?;
-        write_bytes_atomic(&pub_path, &pub_bytes, 0o644)?;
-    } else {
-        fs::set_permissions(key_path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("failed chmod {}: {e}", key_path.display()))?;
-        if !pub_path.exists() {
-            let out = Command::new("ssh-keygen")
-                .args(["-y", "-f", &key_path.to_string_lossy()])
-                .output()
-                .map_err(|e| format!("failed deriving public key: {e}"))?;
-            if !out.status.success() {
+        Err(e) => return Err(format!("failed stating {}: {e}", key_path.display())),
+        Ok(lmeta) => {
+            if !lmeta.file_type().is_file() {
                 return Err(format!(
-                    "ssh-keygen -y failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    "sshKey {} must be a regular file (not a directory or symlink)",
+                    key_path.display()
                 ));
             }
-            let mut pub_line = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if pub_line.split_whitespace().count() == 2 {
-                pub_line.push(' ');
-                pub_line.push_str(comment);
+            let key_file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(key_path)
+                .map_err(|e| format!("failed opening {}: {e}", key_path.display()))?;
+            let fmeta = key_file
+                .metadata()
+                .map_err(|e| format!("failed stating {}: {e}", key_path.display()))?;
+            if !fmeta.is_file() {
+                return Err(format!("sshKey {} must be a regular file", key_path.display()));
             }
-            pub_line.push('\n');
-            write_bytes_atomic(&pub_path, pub_line.as_bytes(), 0o644)?;
+            if (fmeta.permissions().mode() & 0o177) != 0 {
+                key_file
+                    .set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("failed chmod {}: {e}", key_path.display()))?;
+            }
+            drop(key_file);
+            if !pub_path.exists() {
+                let out = Command::new("ssh-keygen")
+                    .args(["-y", "-f", &key_path.to_string_lossy()])
+                    .output()
+                    .map_err(|e| format!("failed deriving public key: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "ssh-keygen -y failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                let mut pub_line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if pub_line.split_whitespace().count() == 2 {
+                    pub_line.push(' ');
+                    pub_line.push_str(comment);
+                }
+                pub_line.push('\n');
+                write_bytes_atomic(&pub_path, pub_line.as_bytes(), 0o644)?;
+            }
         }
     }
     let raw_pub = fs::read_to_string(&pub_path)

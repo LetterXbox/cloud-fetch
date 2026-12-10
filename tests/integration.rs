@@ -830,6 +830,25 @@ fn test_r1_regressions_v1_v2_migration_budget_isolation_controller_and_ssh_perms
     assert_eq!(dir_mode, 0o755, "existing key parent dir mode must not be altered");
     assert_eq!(key_mode, 0o600, "existing private key mode must be tightened to 0600");
 
+    let dot_ssh = tmp.path().join("dot-ssh");
+    fs::create_dir_all(&dot_ssh).unwrap();
+    fs::set_permissions(&dot_ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(ensure_ssh_keypair(&dot_ssh, "test").is_err());
+    assert_eq!(
+        fs::metadata(&dot_ssh).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "directory sshKey must fail without modifying directory mode"
+    );
+
+    let sym_to_dir = tmp.path().join("sym-dir-key");
+    std::os::unix::fs::symlink(&dot_ssh, &sym_to_dir).unwrap();
+    assert!(ensure_ssh_keypair(&sym_to_dir, "test").is_err());
+    assert_eq!(
+        fs::metadata(&dot_ssh).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "symlink to directory sshKey must fail without modifying target mode"
+    );
+
     if let Some(v) = prev_proj {
         std::env::set_var("CLOUD_FETCH_PROJECT", v);
     } else {
