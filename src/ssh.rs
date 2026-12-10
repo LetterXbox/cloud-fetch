@@ -178,24 +178,28 @@ pub fn ensure_ssh_keypair(key_path: &Path, comment: &str) -> Result<String, Stri
         let pub_bytes = fs::read(&tmp_pub).map_err(|e| format!("failed reading generated pubkey: {e}"))?;
         write_bytes_atomic(key_path, &priv_bytes, 0o600)?;
         write_bytes_atomic(&pub_path, &pub_bytes, 0o644)?;
-    } else if !pub_path.exists() {
-        let out = Command::new("ssh-keygen")
-            .args(["-y", "-f", &key_path.to_string_lossy()])
-            .output()
-            .map_err(|e| format!("failed deriving public key: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "ssh-keygen -y failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+    } else {
+        fs::set_permissions(key_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed chmod {}: {e}", key_path.display()))?;
+        if !pub_path.exists() {
+            let out = Command::new("ssh-keygen")
+                .args(["-y", "-f", &key_path.to_string_lossy()])
+                .output()
+                .map_err(|e| format!("failed deriving public key: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "ssh-keygen -y failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            let mut pub_line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if pub_line.split_whitespace().count() == 2 {
+                pub_line.push(' ');
+                pub_line.push_str(comment);
+            }
+            pub_line.push('\n');
+            write_bytes_atomic(&pub_path, pub_line.as_bytes(), 0o644)?;
         }
-        let mut pub_line = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if pub_line.split_whitespace().count() == 2 {
-            pub_line.push(' ');
-            pub_line.push_str(comment);
-        }
-        pub_line.push('\n');
-        write_bytes_atomic(&pub_path, pub_line.as_bytes(), 0o644)?;
     }
     let raw_pub = fs::read_to_string(&pub_path)
         .map_err(|e| format!("failed reading {}: {e}", pub_path.display()))?;

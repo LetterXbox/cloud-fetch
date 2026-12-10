@@ -1,4 +1,3 @@
-use crate::write_stderr_line;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -516,12 +515,12 @@ pub fn load_config() -> Result<Config, String> {
         let (cfg, migrated) =
             parse_config_with_migration(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
         if migrated {
-            if let Err(e) = save_config(&cfg) {
-                write_stderr_line(&format!(
-                    "cloud-fetch: warning: migrated config in memory but failed saving {}: {e}",
+            save_config(&cfg).map_err(|e| {
+                format!(
+                    "config {} requires migration (schema update or controllerId) and could not be saved: {e}",
                     path.display()
-                ));
-            }
+                )
+            })?;
         }
         cfg
     } else {
@@ -540,9 +539,11 @@ pub fn load_config() -> Result<Config, String> {
 pub fn save_config(cfg: &Config) -> Result<(), String> {
     let path = config_path();
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("failed chmod {}: {e}", parent.display()))?;
+        if !parent.exists() {
+            fs::create_dir_all(parent).map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("failed chmod {}: {e}", parent.display()))?;
+        }
     }
     write_json_atomic(&path, cfg, 0o600)
 }

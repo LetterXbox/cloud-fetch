@@ -133,32 +133,36 @@ pub fn budget_stop_fraction(cfg: &Config) -> f64 {
     }
 }
 
+fn budget_config_project(cfg: &Config) -> Option<String> {
+    if cfg.budget.config_path.trim().is_empty() {
+        return None;
+    }
+    let raw = fs::read_to_string(&cfg.budget.config_path).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    val.get("project")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 pub fn snapshot_matches_config(cfg: &Config, saved: &BudgetSnapshot) -> bool {
+    let target = cfg.project.trim();
     match cfg.budget.mode {
         BudgetMode::None => true,
         BudgetMode::GcpPubsub => {
-            saved.project.as_deref() == Some(cfg.project.trim())
+            !target.is_empty()
+                && saved.project.as_deref() == Some(target)
                 && saved.subscription.as_deref() == Some(cfg.budget.subscription.trim())
         }
         BudgetMode::Command => {
+            if target.is_empty() {
+                return false;
+            }
             if let Some(proj) = saved.project.as_deref() {
-                return proj == cfg.project.trim();
+                return proj == target;
             }
-            if !cfg.budget.config_path.trim().is_empty() {
-                if let Ok(raw) = fs::read_to_string(&cfg.budget.config_path) {
-                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                        if let Some(cfg_proj) = val
-                            .get("project")
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            return cfg_proj == cfg.project.trim();
-                        }
-                    }
-                }
-            }
-            true
+            budget_config_project(cfg).as_deref() == Some(target)
         }
     }
 }
@@ -515,7 +519,7 @@ mod tests {
             budget: Some(budget),
             interval: Some(now_la.to_rfc3339()),
             currency: Some("USD".to_string()),
-            project: None,
+            project: Some("test-proj".to_string()),
             subscription: None,
             over_flag: false,
         }
@@ -535,7 +539,7 @@ mod tests {
             budget: Some(budget),
             interval: Some(format!("{year:04}-{month:02}-01T08:00:00Z")),
             currency: Some("USD".to_string()),
-            project: None,
+            project: Some("test-proj".to_string()),
             subscription: None,
             over_flag: false,
         }
@@ -555,6 +559,7 @@ mod tests {
     fn test_stop_fraction_vs_hard_budget_boundaries() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = Config {
+            project: "test-proj".to_string(),
             budget: BudgetConfig {
                 mode: BudgetMode::Command,
                 config_path: tmp.path().join("missing-config.json").to_string_lossy().into_owned(),
@@ -591,6 +596,7 @@ mod tests {
         let cfg_path = tmp.path().join("config.json");
         fs::write(&cfg_path, r#"{"stopAtFraction": 0.85}"#).unwrap();
         let cfg = Config {
+            project: "test-proj".to_string(),
             budget: BudgetConfig {
                 mode: BudgetMode::Command,
                 config_path: cfg_path.to_string_lossy().into_owned(),
@@ -622,6 +628,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state_path = tmp.path().join("budget.json");
         let cfg = Config {
+            project: "test-proj".to_string(),
             budget: BudgetConfig {
                 mode: BudgetMode::Command,
                 command: tmp.path().join("missing-cmd").to_string_lossy().into_owned(),

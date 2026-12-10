@@ -211,10 +211,18 @@ fn test_parse_run_args_defaults_and_sharding() {
 #[test]
 fn test_cleanup_run_checkpoints_removes_superseded_and_preserves_unpulled() {
     let tmp = tempfile::tempdir().unwrap();
-    let ckpt_dir = tmp.path().join(".cloud-fetch-checkpoints/abc123/shard-1");
+    let dest = tmp.path().join("dest");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&dest).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let victim = outside.join("keep.csv");
+    fs::write(&victim, "precious\n").unwrap();
+
+    let ckpt_dir = dest.join(".cloud-fetch-checkpoints/abc123/shard-1");
     fs::create_dir_all(&ckpt_dir).unwrap();
     fs::write(ckpt_dir.join("pulled.csv"), "a,b\n").unwrap();
-    fs::write(ckpt_dir.join("only_in_ckpt.csv"), "x,y\n").unwrap();
+    fs::write(ckpt_dir.join("result.csv"), "x,y\n").unwrap();
+    std::os::unix::fs::symlink(&outside, ckpt_dir.join("escape")).unwrap();
 
     let summary = WorkerSummary {
         shard: 1,
@@ -228,7 +236,11 @@ fn test_cleanup_run_checkpoints_removes_superseded_and_preserves_unpulled() {
         timed_out: false,
         cancelled: false,
         preempted: false,
-        pulled_files: vec!["pulled.csv".to_string()],
+        pulled_files: vec![
+            "pulled.csv".to_string(),
+            "shard-1/result.csv".to_string(),
+            "escape/keep.csv".to_string(),
+        ],
         last_checkpoint: Some(ckpt_dir.to_string_lossy().into_owned()),
         checkpoint_errors: Vec::new(),
         cleaned_up: true,
@@ -236,17 +248,22 @@ fn test_cleanup_run_checkpoints_removes_superseded_and_preserves_unpulled() {
         error: None,
     };
 
-    cleanup_run_checkpoints(tmp.path(), "abc123", &[summary]);
+    cleanup_run_checkpoints(&dest, "abc123", &[summary], false);
     assert!(!ckpt_dir.join("pulled.csv").exists());
     assert!(
-        ckpt_dir.join("only_in_ckpt.csv").is_file(),
-        "un-pulled checkpoint file must be preserved"
+        ckpt_dir.join("result.csv").is_file(),
+        "direct pull of shard-1/result.csv must not delete result.csv checkpoint"
+    );
+    assert!(
+        victim.is_file(),
+        "symlink inside checkpoint dir must not unlink outside file"
     );
 
-    fs::remove_file(ckpt_dir.join("only_in_ckpt.csv")).unwrap();
-    cleanup_run_checkpoints(tmp.path(), "abc123", &[]);
-    assert!(!tmp.path().join(".cloud-fetch-checkpoints/abc123").exists());
-    assert!(!tmp.path().join(".cloud-fetch-checkpoints").exists());
+    fs::remove_file(ckpt_dir.join("result.csv")).unwrap();
+    fs::remove_file(ckpt_dir.join("escape")).unwrap();
+    cleanup_run_checkpoints(&dest, "abc123", &[], false);
+    assert!(!dest.join(".cloud-fetch-checkpoints/abc123").exists());
+    assert!(!dest.join(".cloud-fetch-checkpoints").exists());
 }
 
 #[test]
@@ -749,18 +766,69 @@ fn test_r1_regressions_v1_v2_migration_budget_isolation_controller_and_ssh_perms
     no_ctrl.controller_id.clear();
     assert!(build_provider(&no_ctrl).is_err());
 
+    let snap_no_proj = BudgetSnapshot {
+        project: None,
+        subscription: None,
+        ..snap_a.clone()
+    };
+    let cmd_cfg_b_no_cfg = Config {
+        project: "proj-b".to_string(),
+        controller_id: "aaaa1111bbbb".to_string(),
+        budget: BudgetConfig {
+            mode: BudgetMode::Command,
+            state_path: tmp.path().join("shared-budget.json").to_string_lossy().into_owned(),
+            ..BudgetConfig::default()
+        },
+        ..Config::default()
+    };
+    assert!(!has_usable_budget_observation_for_config(&cmd_cfg_b_no_cfg, &snap_no_proj));
+    assert!(!is_hard_budget_reached(&cmd_cfg_b_no_cfg, &snap_no_proj));
+
+    let bcfg_path = tmp.path().join("budget-hook-config.json");
+    fs::write(&bcfg_path, r#"{"project":"proj-b","stopAtFraction":0.9}"#).unwrap();
+    let mut cmd_cfg_b_matched = cmd_cfg_b_no_cfg.clone();
+    cmd_cfg_b_matched.budget.config_path = bcfg_path.to_string_lossy().into_owned();
+    assert!(has_usable_budget_observation_for_config(&cmd_cfg_b_matched, &snap_no_proj));
+    assert!(is_hard_budget_reached(&cmd_cfg_b_matched, &snap_no_proj));
+
+    let shared_cfg_dir = tmp.path().join("shared-cfg");
+    fs::create_dir_all(&shared_cfg_dir).unwrap();
+    fs::set_permissions(&shared_cfg_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let shared_cfg_file = shared_cfg_dir.join("config.json");
+    fs::write(&shared_cfg_file, r#"{"schemaVersion":3,"project":"base-proj"}"#).unwrap();
+    std::env::set_var("CLOUD_FETCH_CONFIG", &shared_cfg_file);
+    let migrated_loaded = load_config().unwrap();
+    assert!(!migrated_loaded.controller_id.is_empty());
+    let cfg_dir_mode = fs::metadata(&shared_cfg_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(cfg_dir_mode, 0o755, "existing config parent dir mode must not be altered");
+
+    let ro_dir = tmp.path().join("ro-cfg");
+    fs::create_dir_all(&ro_dir).unwrap();
+    let ro_cfg_file = ro_dir.join("config.json");
+    fs::write(&ro_cfg_file, r#"{"schemaVersion":3,"project":"base-proj"}"#).unwrap();
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    std::env::set_var("CLOUD_FETCH_CONFIG", &ro_cfg_file);
+    let ro_res = load_config();
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        ro_res.is_err(),
+        "migration with missing controllerId in read-only dir must fail instead of using ephemeral ID"
+    );
+
     let shared_dir = tmp.path().join("shared-keys");
     fs::create_dir_all(&shared_dir).unwrap();
     fs::set_permissions(&shared_dir, fs::Permissions::from_mode(0o755)).unwrap();
     let key_path = shared_dir.join("id_ed25519");
     let blob = make_ed25519_blob(0x44);
     fs::write(&key_path, "dummy-private-key\n").unwrap();
-    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(shared_dir.join("id_ed25519.pub"), format!("ssh-ed25519 {blob} test\n")).unwrap();
     let pub_out = ensure_ssh_keypair(&key_path, "test").unwrap();
     assert!(pub_out.starts_with("ssh-ed25519 "));
     let dir_mode = fs::metadata(&shared_dir).unwrap().permissions().mode() & 0o777;
+    let key_mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(dir_mode, 0o755, "existing key parent dir mode must not be altered");
+    assert_eq!(key_mode, 0o600, "existing private key mode must be tightened to 0600");
 
     if let Some(v) = prev_proj {
         std::env::set_var("CLOUD_FETCH_PROJECT", v);

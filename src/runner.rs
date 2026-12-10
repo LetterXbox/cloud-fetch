@@ -1408,43 +1408,158 @@ pub fn publish_under_root_fd(root: &Path, rel: &str, src: &Path) -> Result<(), S
     publish_under_open_root_fd(owned.as_raw_fd(), root, rel, src)
 }
 
-fn remove_empty_dirs_bottom_up(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+fn open_subdir_nofollow(parent_fd: RawFd, name: &str) -> Option<OwnedFd> {
+    let c = CString::new(name).ok()?;
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
     };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-            remove_empty_dirs_bottom_up(&p);
-        }
-    }
-    let _ = fs::remove_dir(dir);
+    if fd < 0 { None } else { Some(OwnedFd(fd)) }
 }
 
-pub fn cleanup_run_checkpoints(dest_dir: &Path, run_id: &str, summaries: &[WorkerSummary]) {
-    let ckpt_root = dest_dir.join(".cloud-fetch-checkpoints");
-    let run_dir = ckpt_root.join(run_id);
-    if !run_dir.is_dir() {
+fn unlink_regular_file_under_fd(shard_fd: RawFd, rel: &str) {
+    let Ok(norm) = validate_exact_rel_path(rel) else {
+        return;
+    };
+    let parts: Vec<&str> = norm.split('/').collect();
+    if parts.is_empty() {
         return;
     }
-    for s in summaries {
-        let shard_dir = run_dir.join(format!("shard-{}", s.shard));
-        if !shard_dir.is_dir() {
-            continue;
+    let mut owned_sub: Option<OwnedFd> = None;
+    let mut cur_fd = shard_fd;
+    for seg in &parts[..parts.len() - 1] {
+        let Some(next) = open_subdir_nofollow(cur_fd, seg) else {
+            return;
+        };
+        cur_fd = next.as_raw_fd();
+        owned_sub = Some(next);
+    }
+    let Ok(leaf_c) = CString::new(parts[parts.len() - 1]) else {
+        return;
+    };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let stat_rc = unsafe { libc::fstatat(cur_fd, leaf_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if stat_rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+        unsafe {
+            libc::unlinkat(cur_fd, leaf_c.as_ptr(), 0);
         }
-        let shard_prefix = format!("shard-{}/", s.shard);
-        for pulled in &s.pulled_files {
-            let rel = pulled.strip_prefix(&shard_prefix).unwrap_or(pulled.as_str());
-            if let Ok(norm) = validate_exact_rel_path(rel) {
-                let candidate = shard_dir.join(&norm);
-                if candidate.is_file() {
-                    let _ = fs::remove_file(&candidate);
+    }
+    drop(owned_sub);
+}
+
+fn remove_empty_dirs_under_fd(parent_fd: RawFd, name: &str) {
+    let Some(dir_fd) = open_subdir_nofollow(parent_fd, name) else {
+        return;
+    };
+    let dup_fd = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd >= 0 {
+        let dirp = unsafe { libc::fdopendir(dup_fd) };
+        if dirp.is_null() {
+            unsafe {
+                libc::close(dup_fd);
+            }
+        } else {
+            let mut subdirs = Vec::new();
+            loop {
+                let ent = unsafe { libc::readdir(dirp) };
+                if ent.is_null() {
+                    break;
                 }
+                let cname = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+                let bytes = cname.to_bytes();
+                if bytes == b"." || bytes == b".." {
+                    continue;
+                }
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let rc = unsafe {
+                    libc::fstatat(
+                        dir_fd.as_raw_fd(),
+                        cname.as_ptr(),
+                        &mut st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                };
+                if rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                    if let Ok(s) = cname.to_str() {
+                        subdirs.push(s.to_string());
+                    }
+                }
+            }
+            unsafe {
+                libc::closedir(dirp);
+            }
+            for sub in subdirs {
+                remove_empty_dirs_under_fd(dir_fd.as_raw_fd(), &sub);
             }
         }
     }
-    remove_empty_dirs_bottom_up(&run_dir);
-    let _ = fs::remove_dir(&ckpt_root);
+    drop(dir_fd);
+    if let Ok(name_c) = CString::new(name) {
+        unsafe {
+            libc::unlinkat(parent_fd, name_c.as_ptr(), libc::AT_REMOVEDIR);
+        }
+    }
+}
+
+pub fn cleanup_run_checkpoints_under_fd(
+    root_fd: RawFd,
+    run_id: &str,
+    summaries: &[WorkerSummary],
+    strip_shard_prefix: bool,
+) {
+    let Ok(norm_run_id) = validate_exact_rel_path(run_id) else {
+        return;
+    };
+    if norm_run_id.contains('/') {
+        return;
+    }
+    let Some(ckpt_root_fd) = open_subdir_nofollow(root_fd, ".cloud-fetch-checkpoints") else {
+        return;
+    };
+    {
+        let Some(run_dir_fd) = open_subdir_nofollow(ckpt_root_fd.as_raw_fd(), &norm_run_id) else {
+            return;
+        };
+        for s in summaries {
+            let shard_name = format!("shard-{}", s.shard);
+            let Some(shard_fd) = open_subdir_nofollow(run_dir_fd.as_raw_fd(), &shard_name) else {
+                continue;
+            };
+            let shard_prefix = format!("{shard_name}/");
+            for pulled in &s.pulled_files {
+                let rel = if strip_shard_prefix {
+                    let Some(stripped) = pulled.strip_prefix(&shard_prefix) else {
+                        continue;
+                    };
+                    stripped
+                } else {
+                    pulled.as_str()
+                };
+                unlink_regular_file_under_fd(shard_fd.as_raw_fd(), rel);
+            }
+        }
+    }
+    remove_empty_dirs_under_fd(ckpt_root_fd.as_raw_fd(), &norm_run_id);
+    drop(ckpt_root_fd);
+    if let Ok(root_name_c) = CString::new(".cloud-fetch-checkpoints") {
+        unsafe {
+            libc::unlinkat(root_fd, root_name_c.as_ptr(), libc::AT_REMOVEDIR);
+        }
+    }
+}
+
+pub fn cleanup_run_checkpoints(
+    dest_dir: &Path,
+    run_id: &str,
+    summaries: &[WorkerSummary],
+    strip_shard_prefix: bool,
+) {
+    if let Ok(dest_fd) = open_dest_root_fd(dest_dir) {
+        cleanup_run_checkpoints_under_fd(dest_fd.as_raw_fd(), run_id, summaries, strip_shard_prefix);
+    }
 }
 
 struct WorkerContext<'a> {
@@ -2263,7 +2378,8 @@ pub fn execute_run(cfg: &Config, args: &[String]) -> Result<i32, (String, i32)> 
     }
 
     if final_code == 0 && !summaries.iter().any(|s| s.retained_for_recovery) {
-        cleanup_run_checkpoints(&opts.dest_dir, &run_id, &summaries);
+        let strip_shard_prefix = opts.per_worker_out && opts.workers.len() > 1;
+        cleanup_run_checkpoints_under_fd(dest_root.as_raw_fd(), &run_id, &summaries, strip_shard_prefix);
     }
 
     if opts.as_json {
