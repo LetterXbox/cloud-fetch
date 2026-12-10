@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::ffi::{CString, OsStr, OsString};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
@@ -112,12 +112,24 @@ pub struct OwnershipTracker {
 }
 
 impl OwnershipTracker {
+    fn key(rel: &str) -> String {
+        #[cfg(target_os = "macos")]
+        {
+            rel.to_lowercase()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            rel.to_string()
+        }
+    }
+
     pub fn try_claim(&mut self, rel: &str) -> bool {
-        if self.claimed_files.contains(rel) || self.claimed_dirs.contains(rel) {
+        let norm_key = Self::key(rel);
+        if self.claimed_files.contains(&norm_key) || self.claimed_dirs.contains(&norm_key) {
             return false;
         }
         let mut prefix = String::new();
-        let parts: Vec<&str> = rel.split('/').collect();
+        let parts: Vec<&str> = norm_key.split('/').collect();
         for part in &parts[..parts.len().saturating_sub(1)] {
             if !prefix.is_empty() {
                 prefix.push('/');
@@ -127,7 +139,7 @@ impl OwnershipTracker {
                 return false;
             }
         }
-        self.claimed_files.insert(rel.to_string());
+        self.claimed_files.insert(norm_key.clone());
         prefix.clear();
         for part in &parts[..parts.len().saturating_sub(1)] {
             if !prefix.is_empty() {
@@ -1234,7 +1246,17 @@ pub fn extract_and_validate_pull_tar_file(
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("failed creating stage dir: {e}"))?;
         }
-        let mut out_f = File::create(&out_path).map_err(|e| format!("failed creating stage file: {e}"))?;
+        let mut out_f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out_path)
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    format!("filesystem path collision extracting {norm:?}")
+                } else {
+                    format!("failed creating stage file {norm:?}: {e}")
+                }
+            })?;
         let copied = io::copy(&mut entry, &mut out_f).map_err(|e| format!("failed extracting {norm}: {e}"))?;
         if copied != size {
             return Err(format!("size mismatch extracting {norm}"));
@@ -1386,17 +1408,43 @@ pub fn publish_under_root_fd(root: &Path, rel: &str, src: &Path) -> Result<(), S
     publish_under_open_root_fd(owned.as_raw_fd(), root, rel, src)
 }
 
-pub fn cleanup_run_checkpoints(dest_dir: &Path, run_id: &str) {
-    let ckpt_root = dest_dir.join(".cloud-fetch-checkpoints");
-    let run_dir = ckpt_root.join(run_id);
-    if run_dir.is_dir() {
-        let _ = fs::remove_dir_all(&run_dir);
-    }
-    if let Ok(mut rd) = fs::read_dir(&ckpt_root) {
-        if rd.next().is_none() {
-            let _ = fs::remove_dir(&ckpt_root);
+fn remove_empty_dirs_bottom_up(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            remove_empty_dirs_bottom_up(&p);
         }
     }
+    let _ = fs::remove_dir(dir);
+}
+
+pub fn cleanup_run_checkpoints(dest_dir: &Path, run_id: &str, summaries: &[WorkerSummary]) {
+    let ckpt_root = dest_dir.join(".cloud-fetch-checkpoints");
+    let run_dir = ckpt_root.join(run_id);
+    if !run_dir.is_dir() {
+        return;
+    }
+    for s in summaries {
+        let shard_dir = run_dir.join(format!("shard-{}", s.shard));
+        if !shard_dir.is_dir() {
+            continue;
+        }
+        let shard_prefix = format!("shard-{}/", s.shard);
+        for pulled in &s.pulled_files {
+            let rel = pulled.strip_prefix(&shard_prefix).unwrap_or(pulled.as_str());
+            if let Ok(norm) = validate_exact_rel_path(rel) {
+                let candidate = shard_dir.join(&norm);
+                if candidate.is_file() {
+                    let _ = fs::remove_file(&candidate);
+                }
+            }
+        }
+    }
+    remove_empty_dirs_bottom_up(&run_dir);
+    let _ = fs::remove_dir(&ckpt_root);
 }
 
 struct WorkerContext<'a> {
@@ -2134,8 +2182,6 @@ pub fn execute_run(cfg: &Config, args: &[String]) -> Result<i32, (String, i32)> 
         }
     }
 
-    warn_skipped_local_secrets(&opts);
-
     let run_id = random_hex(8).map_err(|e| (e, 1))?;
     let mut regions_seen = Vec::new();
     for w in &opts.workers {
@@ -2148,6 +2194,8 @@ pub fn execute_run(cfg: &Config, args: &[String]) -> Result<i32, (String, i32)> 
         opts.workers.len(),
         regions_seen.join(",")
     ));
+
+    warn_skipped_local_secrets(&opts);
 
     let temp_dir = tempfile::Builder::new()
         .prefix(&format!("cloud-fetch-run-{run_id}-"))
@@ -2215,7 +2263,7 @@ pub fn execute_run(cfg: &Config, args: &[String]) -> Result<i32, (String, i32)> 
     }
 
     if final_code == 0 && !summaries.iter().any(|s| s.retained_for_recovery) {
-        cleanup_run_checkpoints(&opts.dest_dir, &run_id);
+        cleanup_run_checkpoints(&opts.dest_dir, &run_id, &summaries);
     }
 
     if opts.as_json {

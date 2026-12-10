@@ -1,4 +1,4 @@
-use crate::config::{default_budget_state_path, write_json_atomic, BudgetMode, Config};
+use crate::config::{scoped_budget_state_path, write_json_atomic, BudgetMode, Config};
 use crate::locks::budget_lock;
 use crate::ssh::run_subprocess_with_timeout_cancelable;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -21,6 +21,10 @@ pub struct BudgetSnapshot {
     pub budget: Option<f64>,
     pub interval: Option<String>,
     pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<String>,
     #[serde(skip)]
     pub over_flag: bool,
 }
@@ -129,6 +133,40 @@ pub fn budget_stop_fraction(cfg: &Config) -> f64 {
     }
 }
 
+pub fn snapshot_matches_config(cfg: &Config, saved: &BudgetSnapshot) -> bool {
+    match cfg.budget.mode {
+        BudgetMode::None => true,
+        BudgetMode::GcpPubsub => {
+            saved.project.as_deref() == Some(cfg.project.trim())
+                && saved.subscription.as_deref() == Some(cfg.budget.subscription.trim())
+        }
+        BudgetMode::Command => {
+            if let Some(proj) = saved.project.as_deref() {
+                return proj == cfg.project.trim();
+            }
+            if !cfg.budget.config_path.trim().is_empty() {
+                if let Ok(raw) = fs::read_to_string(&cfg.budget.config_path) {
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(cfg_proj) = val
+                            .get("project")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return cfg_proj == cfg.project.trim();
+                        }
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
+pub fn has_usable_budget_observation_for_config(cfg: &Config, saved: &BudgetSnapshot) -> bool {
+    has_usable_budget_observation(saved) && snapshot_matches_config(cfg, saved)
+}
+
 pub fn is_over_budget(cfg: &Config, saved: &BudgetSnapshot) -> bool {
     if !budget_enabled(cfg) {
         return false;
@@ -136,7 +174,7 @@ pub fn is_over_budget(cfg: &Config, saved: &BudgetSnapshot) -> bool {
     if saved.over_flag {
         return true;
     }
-    if !has_usable_budget_observation(saved) {
+    if !has_usable_budget_observation_for_config(cfg, saved) {
         return false;
     }
     spent_fraction(saved) >= budget_stop_fraction(cfg)
@@ -146,7 +184,7 @@ pub fn is_hard_budget_reached(cfg: &Config, saved: &BudgetSnapshot) -> bool {
     if !budget_enabled(cfg) {
         return false;
     }
-    if !has_usable_budget_observation(saved) {
+    if !has_usable_budget_observation_for_config(cfg, saved) {
         return false;
     }
     spent_fraction(saved) >= 1.0
@@ -156,7 +194,7 @@ fn resolve_budget_state_path(cfg: &Config) -> Option<PathBuf> {
     if !cfg.budget.state_path.trim().is_empty() {
         Some(PathBuf::from(cfg.budget.state_path.trim()))
     } else {
-        default_budget_state_path().ok()
+        scoped_budget_state_path(cfg).ok()
     }
 }
 
@@ -178,6 +216,8 @@ fn parse_budget_json(raw: &str) -> Option<BudgetSnapshot> {
         budget: get_f64("budget"),
         interval: get_str("interval"),
         currency: get_str("currency"),
+        project: get_str("project"),
+        subscription: get_str("subscription"),
         over_flag: false,
     })
 }
@@ -219,7 +259,10 @@ fn is_fresh_pulled_at(snap: &BudgetSnapshot) -> bool {
     }
 }
 
-pub fn merge_pubsub_messages_into_snapshot(saved: &mut BudgetSnapshot, raw_messages_json: &str) -> Result<(), String> {
+pub fn merge_pubsub_messages_into_snapshot(
+    saved: &mut BudgetSnapshot,
+    raw_messages_json: &str,
+) -> Result<Vec<String>, String> {
     let parsed: Value = serde_json::from_str(if raw_messages_json.trim().is_empty() {
         "[]"
     } else {
@@ -229,7 +272,11 @@ pub fn merge_pubsub_messages_into_snapshot(saved: &mut BudgetSnapshot, raw_messa
     let arr = parsed
         .as_array()
         .ok_or_else(|| "pubsub pull response must be a JSON array".to_string())?;
+    let mut ack_ids = Vec::new();
     for item in arr {
+        if let Some(ack_id) = item.get("ackId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            ack_ids.push(ack_id.to_string());
+        }
         let Some(msg) = item.get("message").and_then(|v| v.as_object()) else {
             continue;
         };
@@ -267,7 +314,7 @@ pub fn merge_pubsub_messages_into_snapshot(saved: &mut BudgetSnapshot, raw_messa
         }
     }
     saved.pulled_at = Some(now_epoch());
-    Ok(())
+    Ok(ack_ids)
 }
 
 fn refresh_budget_gcp_pubsub<F>(cfg: &Config, cancel_check: &F) -> (BudgetSnapshot, bool)
@@ -279,7 +326,10 @@ where
         Err(_) => return (BudgetSnapshot::default(), false),
     };
     let (mut saved, ok) = read_budget_snapshot(cfg);
-    let usable = ok && has_usable_budget_observation(&saved);
+    if !snapshot_matches_config(cfg, &saved) {
+        saved = BudgetSnapshot::default();
+    }
+    let usable = ok && has_usable_budget_observation_for_config(cfg, &saved);
     if usable && is_fresh_pulled_at(&saved) {
         return (saved, true);
     }
@@ -292,7 +342,6 @@ where
         "subscriptions".to_string(),
         "pull".to_string(),
         sub.to_string(),
-        "--auto-ack".to_string(),
         "--limit=100".to_string(),
         "--format=json".to_string(),
         format!("--project={}", cfg.project),
@@ -301,12 +350,36 @@ where
     if let Ok((0, stdout, _)) =
         run_subprocess_with_timeout_cancelable("gcloud", &args, None, Duration::from_secs(60), cancel_check)
     {
-        if merge_pubsub_messages_into_snapshot(&mut saved, &stdout).is_ok() {
-            if let Some(path) = resolve_budget_state_path(cfg) {
-                let _ = write_json_atomic(&path, &saved, 0o600);
+        let mut candidate = saved.clone();
+        if let Ok(ack_ids) = merge_pubsub_messages_into_snapshot(&mut candidate, &stdout) {
+            candidate.project = Some(cfg.project.trim().to_string());
+            candidate.subscription = Some(sub.to_string());
+            let Some(path) = resolve_budget_state_path(cfg) else {
+                return (candidate, false);
+            };
+            if write_json_atomic(&path, &candidate, 0o600).is_err() {
+                return (candidate, false);
             }
-            let now_ok = has_usable_budget_observation(&saved) && is_fresh_pulled_at(&saved);
-            return (saved, now_ok);
+            if !ack_ids.is_empty() {
+                let ack_args = vec![
+                    "pubsub".to_string(),
+                    "subscriptions".to_string(),
+                    "ack".to_string(),
+                    sub.to_string(),
+                    format!("--ack-ids={}", ack_ids.join(",")),
+                    format!("--project={}", cfg.project),
+                    "--quiet".to_string(),
+                ];
+                let _ = run_subprocess_with_timeout_cancelable(
+                    "gcloud",
+                    &ack_args,
+                    None,
+                    Duration::from_secs(30),
+                    &|| false,
+                );
+            }
+            let now_ok = has_usable_budget_observation_for_config(cfg, &candidate) && is_fresh_pulled_at(&candidate);
+            return (candidate, now_ok);
         }
     }
     (saved, false)
@@ -318,7 +391,7 @@ where
 {
     let cmd_str = cfg.budget.command.trim();
     let cmd_path = Path::new(cmd_str);
-    if !cmd_str.is_empty() && is_executable(cmd_path) {
+    if !cmd_str.is_empty() && cmd_path.is_absolute() && is_executable(cmd_path) {
         if let Ok((code, stdout, _)) = run_subprocess_with_timeout_cancelable(
             cmd_str,
             &["budget".to_string()],
@@ -328,7 +401,7 @@ where
         ) {
             if code == 3 {
                 let (mut snap, snap_ok) = read_budget_snapshot(cfg);
-                if !snap_ok || !has_usable_budget_observation(&snap) {
+                if !snap_ok || !has_usable_budget_observation_for_config(cfg, &snap) {
                     if let Some(parsed) = parse_budget_json(stdout.trim()) {
                         snap = parsed;
                     }
@@ -338,11 +411,14 @@ where
             }
             if code == 0 {
                 let (refreshed, refreshed_ok) = read_budget_snapshot(cfg);
-                if refreshed_ok && has_usable_budget_observation(&refreshed) && is_fresh_pulled_at(&refreshed) {
+                if refreshed_ok
+                    && has_usable_budget_observation_for_config(cfg, &refreshed)
+                    && is_fresh_pulled_at(&refreshed)
+                {
                     return (refreshed, true);
                 }
                 if let Some(parsed) = parse_budget_json(stdout.trim()) {
-                    if has_usable_budget_observation(&parsed) && is_fresh_pulled_at(&parsed) {
+                    if has_usable_budget_observation_for_config(cfg, &parsed) && is_fresh_pulled_at(&parsed) {
                         return (parsed, true);
                     }
                     if is_over_budget(cfg, &parsed) {
@@ -370,8 +446,11 @@ where
     if !budget_enabled(cfg) {
         return (BudgetSnapshot::default(), true);
     }
-    let (saved, ok) = read_budget_snapshot(cfg);
-    let usable = ok && has_usable_budget_observation(&saved);
+    let (mut saved, ok) = read_budget_snapshot(cfg);
+    if !snapshot_matches_config(cfg, &saved) {
+        saved = BudgetSnapshot::default();
+    }
+    let usable = ok && has_usable_budget_observation_for_config(cfg, &saved);
     let fresh = usable && is_fresh_pulled_at(&saved);
     if allow_refresh && !fresh && !cancel_check() {
         return match cfg.budget.mode {
@@ -436,6 +515,8 @@ mod tests {
             budget: Some(budget),
             interval: Some(now_la.to_rfc3339()),
             currency: Some("USD".to_string()),
+            project: None,
+            subscription: None,
             over_flag: false,
         }
     }
@@ -454,6 +535,8 @@ mod tests {
             budget: Some(budget),
             interval: Some(format!("{year:04}-{month:02}-01T08:00:00Z")),
             currency: Some("USD".to_string()),
+            project: None,
+            subscription: None,
             over_flag: false,
         }
     }
@@ -576,15 +659,34 @@ mod tests {
             r#"{"costAmount": 42.25, "budgetAmount": 100.0, "costIntervalStart": "2026-12-01T08:00:00Z", "currencyCode": "USD"}"#,
         );
         let payload = serde_json::json!([
-            {"message": {"publishTime": "2026-12-10T08:00:00Z", "data": newer}},
-            {"message": {"publishTime": "2026-12-10T07:00:00Z", "data": older}},
+            {"ackId": "ack-1", "message": {"publishTime": "2026-12-10T08:00:00Z", "data": newer}},
+            {"ackId": "ack-2", "message": {"publishTime": "2026-12-10T07:00:00Z", "data": older}},
         ])
         .to_string();
         let mut snap = BudgetSnapshot::default();
-        merge_pubsub_messages_into_snapshot(&mut snap, &payload).unwrap();
+        let ack_ids = merge_pubsub_messages_into_snapshot(&mut snap, &payload).unwrap();
+        assert_eq!(ack_ids, vec!["ack-1", "ack-2"]);
         assert_eq!(snap.cost, Some(42.25));
         assert_eq!(snap.budget, Some(100.0));
         assert_eq!(snap.currency.as_deref(), Some("USD"));
         assert!(snap.pulled_at.is_some());
+
+        let mut cfg_a = Config {
+            project: "proj-a".to_string(),
+            budget: BudgetConfig {
+                mode: BudgetMode::GcpPubsub,
+                subscription: "sub-a".to_string(),
+                ..BudgetConfig::default()
+            },
+            ..Config::default()
+        };
+        snap.project = Some("proj-a".to_string());
+        snap.subscription = Some("sub-a".to_string());
+        snap.interval = Some(Utc::now().with_timezone(&Los_Angeles).to_rfc3339());
+        assert!(has_usable_budget_observation_for_config(&cfg_a, &snap));
+
+        cfg_a.project = "proj-b".to_string();
+        assert!(!has_usable_budget_observation_for_config(&cfg_a, &snap));
+        assert!(!is_hard_budget_reached(&cfg_a, &snap));
     }
 }

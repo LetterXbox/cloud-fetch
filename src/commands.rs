@@ -3,7 +3,8 @@ use crate::budget::{
     is_over_budget, read_budget_state, spent_fraction,
 };
 use crate::config::{
-    config_path, default_storage_location_for_region, resolve_region, save_config, BudgetMode, Config,
+    config_path, default_storage_location_for_region, generate_controller_id, is_valid_controller_id,
+    resolve_region, save_config, BudgetMode, Config,
 };
 use crate::gcp::{detect_gcloud_default_project, instance_age_secs, instance_stopped_age_secs};
 use crate::locks::{
@@ -274,8 +275,22 @@ pub fn cmd_init(args: &[String]) -> Result<i32, (String, i32)> {
     };
     let project = validate_project_id(&project_raw)?;
 
+    let existing_controller_id = if cfg_file.exists() {
+        std::fs::read_to_string(&cfg_file)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v.get("controllerId").and_then(|c| c.as_str()).map(|s| s.to_string()))
+            .filter(|id| is_valid_controller_id(id))
+    } else {
+        None
+    };
+    let controller_id = match existing_controller_id {
+        Some(id) => id,
+        None => generate_controller_id().map_err(|e| (e, 1))?,
+    };
     let mut cfg = Config {
         project,
+        controller_id,
         ..Config::default()
     };
 
@@ -328,11 +343,20 @@ pub fn cmd_init(args: &[String]) -> Result<i32, (String, i32)> {
             2,
         ));
     }
-    if cfg.budget.mode == BudgetMode::Command && cfg.budget.command.trim().is_empty() {
-        return Err((
-            "--budget-mode command requires --budget-command <PATH>".to_string(),
-            2,
-        ));
+    if cfg.budget.mode == BudgetMode::Command {
+        let cmd = cfg.budget.command.trim();
+        if cmd.is_empty() {
+            return Err((
+                "--budget-mode command requires --budget-command <ABS_PATH>".to_string(),
+                2,
+            ));
+        }
+        if !Path::new(cmd).is_absolute() {
+            return Err((
+                format!("--budget-command must be an absolute path (got {cmd:?})"),
+                2,
+            ));
+        }
     }
 
     ensure_ssh_keypair(Path::new(&cfg.ssh_key), "cloud-fetch-runner").map_err(|e| (e, 4))?;
@@ -448,15 +472,22 @@ pub fn cmd_bake_image(cfg: &Config, args: &[String]) -> Result<i32, (String, i32
     let outcome = provider.bake_image(&req, &cancel_check)?;
 
     let old_image_name = cfg.image_name.clone();
-    let mut updated_cfg = cfg.clone();
-    updated_cfg.image_name = outcome.candidate_image.clone();
-    save_config(&updated_cfg).map_err(|e| (format!("failed saving updated config: {e}"), 1))?;
+    if cfg.project_overridden_by_env {
+        write_stderr_line(&format!(
+            "cloud-fetch: CLOUD_FETCH_PROJECT override active ({}); skipping config.json writeback (built image: {})",
+            cfg.project, outcome.candidate_image
+        ));
+    } else {
+        let mut updated_cfg = cfg.clone();
+        updated_cfg.image_name = outcome.candidate_image.clone();
+        save_config(&updated_cfg).map_err(|e| (format!("failed saving updated config: {e}"), 1))?;
 
-    if old_image_name != outcome.candidate_image {
-        if let Ok(Some(old_val)) = provider.describe_image(&old_image_name) {
-            if old_val.managed_by.as_deref() == Some("cloud-fetch-runner") {
-                write_stderr_line(&format!("cloud-fetch: retiring previous runner image {old_image_name}"));
-                let _ = provider.delete_image(&old_image_name);
+        if old_image_name != outcome.candidate_image {
+            if let Ok(Some(old_val)) = provider.describe_image(&old_image_name) {
+                if old_val.managed_by.as_deref() == Some("cloud-fetch-runner") {
+                    write_stderr_line(&format!("cloud-fetch: retiring previous runner image {old_image_name}"));
+                    let _ = provider.delete_image(&old_image_name);
+                }
             }
         }
     }

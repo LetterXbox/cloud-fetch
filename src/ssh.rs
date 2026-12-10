@@ -9,7 +9,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde_json::{json, Value};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
@@ -72,31 +72,38 @@ pub fn validate_ed25519_wire_key(key_type: &str, key_blob: &str) -> Option<Strin
     Some(format!("{key_type} {key_blob}"))
 }
 
+const MAX_LINE_BUFFER_BYTES: usize = 64 * 1024;
+
 pub fn parse_guest_attribute_ed25519_key(json_text: &str) -> Option<String> {
-    let val: Value = serde_json::from_str(json_text).ok()?;
-    let items: Vec<&Value> = if let Some(arr) = val.as_array() {
+    let data: Value = serde_json::from_str(json_text).ok()?;
+    let items: Vec<&Value> = if let Some(arr) = data.as_array() {
         arr.iter().collect()
-    } else if let Some(arr) = val
+    } else if let Some(arr) = data
         .get("queryValue")
         .and_then(|q| q.get("items"))
         .and_then(|i| i.as_array())
     {
         arr.iter().collect()
+    } else if let Some(arr) = data.get("items").and_then(|i| i.as_array()) {
+        arr.iter().collect()
     } else {
         return None;
     };
     for item in items {
-        let key_name = item.get("key").and_then(|v| v.as_str()).unwrap_or("");
-        if key_name != "ssh-ed25519" {
-            continue;
-        }
-        let raw_val = item.get("value").and_then(|v| v.as_str()).unwrap_or("").trim();
-        let mut parts = raw_val.split_whitespace();
-        let (Some(kt), Some(kb)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        if let Some(valid) = validate_ed25519_wire_key(kt, kb) {
-            return Some(valid);
+        let ns = item.get("namespace").and_then(|v| v.as_str());
+        let key_name = item.get("key").and_then(|v| v.as_str());
+        if matches!(ns, None | Some("hostkeys")) && key_name == Some("ssh-ed25519") {
+            let raw_val = item.get("value").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let parts: Vec<&str> = raw_val.split_whitespace().collect();
+            if parts.len() >= 2 {
+                if let Some(valid) = validate_ed25519_wire_key(parts[0], parts[1]) {
+                    return Some(valid);
+                }
+            } else if parts.len() == 1 {
+                if let Some(valid) = validate_ed25519_wire_key("ssh-ed25519", parts[0]) {
+                    return Some(valid);
+                }
+            }
         }
     }
     None
@@ -136,11 +143,14 @@ pub fn parse_serial_ed25519_host_key(serial_text: &str) -> Option<String> {
 pub fn ensure_ssh_keypair(key_path: &Path, comment: &str) -> Result<String, String> {
     let _lock = ssh_key_lock(key_path)?;
     let pub_path = PathBuf::from(format!("{}.pub", key_path.display()));
-    if let Some(parent) = key_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-    }
     if !key_path.exists() {
+        if let Some(parent) = key_path.parent() {
+            if !parent.exists() {
+                fs::create_dir_all(parent).map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("failed chmod {}: {e}", parent.display()))?;
+            }
+        }
         let tmp_dir = tempfile::Builder::new()
             .prefix("cloud-fetch-keygen-")
             .tempdir_in(key_path.parent().unwrap_or_else(|| Path::new("/tmp")))
@@ -187,7 +197,6 @@ pub fn ensure_ssh_keypair(key_path: &Path, comment: &str) -> Result<String, Stri
         pub_line.push('\n');
         write_bytes_atomic(&pub_path, pub_line.as_bytes(), 0o644)?;
     }
-    let _ = fs::set_permissions(key_path, fs::Permissions::from_mode(0o600));
     let raw_pub = fs::read_to_string(&pub_path)
         .map_err(|e| format!("failed reading {}: {e}", pub_path.display()))?;
     let trimmed = raw_pub.trim();
@@ -573,36 +582,87 @@ pub struct StreamOutcome {
     pub cancelled: bool,
 }
 
-fn stream_reader_to_target(
-    reader: impl Read,
+fn emit_stream_bytes(bytes: &[u8], to_stderr: bool) -> bool {
+    let res = if to_stderr {
+        let mut err = io::stderr().lock();
+        err.write_all(bytes).and_then(|()| err.flush())
+    } else {
+        let mut out = io::stdout().lock();
+        out.write_all(bytes).and_then(|()| out.flush())
+    };
+    res.is_ok()
+}
+
+fn stream_pipe<R: Read + Send + 'static>(
+    mut pipe: R,
     prefix: Option<String>,
     to_stderr: bool,
-) -> Result<(), String> {
-    let mut buf_reader = BufReader::new(reader);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let n = buf_reader.read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        if to_stderr {
-            let mut lock = io::stderr().lock();
-            if let Some(p) = &prefix {
-                let _ = lock.write_all(p.as_bytes());
+) -> mpsc::Receiver<()> {
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut raw_buf = [0u8; 8192];
+        if let Some(pfx) = prefix {
+            let mut pending = Vec::new();
+            loop {
+                match pipe.read(&mut raw_buf) {
+                    Ok(0) => {
+                        if !pending.is_empty() {
+                            let mut out = Vec::with_capacity(pfx.len() + pending.len() + 1);
+                            out.extend_from_slice(pfx.as_bytes());
+                            out.extend_from_slice(&pending);
+                            if !pending.ends_with(b"\n") {
+                                out.push(b'\n');
+                            }
+                            let _ = emit_stream_bytes(&out, to_stderr);
+                        }
+                        break;
+                    }
+                    Ok(n) => {
+                        pending.extend_from_slice(&raw_buf[..n]);
+                        loop {
+                            if let Some(nl_pos) = pending.iter().position(|&b| b == b'\n') {
+                                let line: Vec<u8> = pending.drain(..=nl_pos).collect();
+                                let mut out = Vec::with_capacity(pfx.len() + line.len());
+                                out.extend_from_slice(pfx.as_bytes());
+                                out.extend_from_slice(&line);
+                                if !emit_stream_bytes(&out, to_stderr) {
+                                    let _ = done_tx.send(());
+                                    return;
+                                }
+                            } else if pending.len() >= MAX_LINE_BUFFER_BYTES {
+                                let chunk = std::mem::take(&mut pending);
+                                let mut out = Vec::with_capacity(pfx.len() + chunk.len() + 1);
+                                out.extend_from_slice(pfx.as_bytes());
+                                out.extend_from_slice(&chunk);
+                                out.push(b'\n');
+                                if !emit_stream_bytes(&out, to_stderr) {
+                                    let _ = done_tx.send(());
+                                    return;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
             }
-            let _ = lock.write_all(&line);
-            let _ = lock.flush();
         } else {
-            let mut lock = io::stdout().lock();
-            if let Some(p) = &prefix {
-                let _ = lock.write_all(p.as_bytes());
+            loop {
+                match pipe.read(&mut raw_buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if !emit_stream_bytes(&raw_buf[..n], to_stderr) {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
             }
-            let _ = lock.write_all(&line);
-            let _ = lock.flush();
         }
-    }
-    Ok(())
+        let _ = done_tx.send(());
+    });
+    done_rx
 }
 
 pub fn run_ssh_exec_streaming<F>(
@@ -627,21 +687,11 @@ where
     configure_child_session(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("failed spawning ssh: {e}"))?;
 
-    let out_pipe = child.stdout.take();
-    let err_pipe = child.stderr.take();
-    let p_out = prefix.clone();
-    let p_err = prefix;
-
-    let out_handle = thread::spawn(move || {
-        if let Some(r) = out_pipe {
-            let _ = stream_reader_to_target(r, p_out, route_stdout_to_stderr);
-        }
-    });
-    let err_handle = thread::spawn(move || {
-        if let Some(r) = err_pipe {
-            let _ = stream_reader_to_target(r, p_err, true);
-        }
-    });
+    let stdout_done = child
+        .stdout
+        .take()
+        .map(|p| stream_pipe(p, prefix.clone(), route_stdout_to_stderr));
+    let stderr_done = child.stderr.take().map(|p| stream_pipe(p, prefix, true));
 
     let owned_spec = spec_bytes.to_vec();
     if let Some(mut stdin_pipe) = child.stdin.take() {
@@ -650,7 +700,7 @@ where
         });
     }
 
-    let deadline = timeout.map(|t| Instant::now() + t + Duration::from_secs(30));
+    let deadline = timeout.and_then(|t| Instant::now().checked_add(t + Duration::from_secs(10)));
     let mut timed_out = false;
     let mut cancelled = false;
     let code = loop {
@@ -658,29 +708,41 @@ where
             cancelled = true;
             break 130;
         }
-        if let Ok(Some(status)) = child.try_wait() {
-            break exit_status_code(status);
-        }
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
                 timed_out = true;
                 break 124;
             }
         }
-        thread::sleep(Duration::from_millis(50));
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let c = exit_status_code(status);
+                if c == 124 && timeout.is_some() {
+                    timed_out = true;
+                }
+                break c;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Err(_) => break 1,
+        }
     };
 
     if cancelled || timed_out {
-        terminate_process_group(&mut child, Duration::from_secs(3), Duration::from_secs(2));
+        terminate_process_group(&mut child, Duration::from_secs(5), Duration::from_secs(2));
     } else {
         let _ = child.wait();
     }
-    let _ = out_handle.join();
-    let _ = err_handle.join();
+    let drain_wait = Duration::from_secs(1);
+    if let Some(rx) = stdout_done {
+        let _ = rx.recv_timeout(drain_wait);
+    }
+    if let Some(rx) = stderr_done {
+        let _ = rx.recv_timeout(drain_wait);
+    }
 
     Ok(StreamOutcome {
-        exit_code: if code == 124 { 124 } else { code },
-        timed_out: timed_out || code == 124,
+        exit_code: if timed_out { 124 } else { code },
+        timed_out,
         cancelled,
     })
 }

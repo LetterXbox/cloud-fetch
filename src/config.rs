@@ -72,6 +72,10 @@ pub struct Config {
     #[serde(default)]
     pub project: String,
     #[serde(default)]
+    pub controller_id: String,
+    #[serde(skip)]
+    pub project_overridden_by_env: bool,
+    #[serde(default)]
     pub budget: BudgetConfig,
     #[serde(default = "default_region")]
     pub default_region: String,
@@ -299,6 +303,8 @@ impl Default for Config {
             schema_version: default_schema_version(),
             provider: default_provider(),
             project: String::new(),
+            controller_id: String::new(),
+            project_overridden_by_env: false,
             budget: BudgetConfig::default(),
             default_region: default_region(),
             ssh_user: default_ssh_user(),
@@ -340,8 +346,42 @@ pub fn state_dir() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-pub fn default_budget_state_path() -> Result<PathBuf, String> {
-    Ok(state_dir()?.join("budget.json"))
+pub fn generate_controller_id() -> Result<String, String> {
+    let mut f = fs::File::open("/dev/urandom").map_err(|e| format!("failed opening /dev/urandom: {e}"))?;
+    let mut buf = [0u8; 6];
+    std::io::Read::read_exact(&mut f, &mut buf).map_err(|e| format!("failed reading /dev/urandom: {e}"))?;
+    let mut out = String::with_capacity(12);
+    for b in buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+pub fn is_valid_controller_id(id: &str) -> bool {
+    (4..=32).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn fnv1a_64_str(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+pub fn scoped_budget_state_path(cfg: &Config) -> Result<PathBuf, String> {
+    let key = format!(
+        "{}|{}|{}",
+        cfg.provider.trim(),
+        cfg.project.trim(),
+        cfg.budget.subscription.trim()
+    );
+    let hash = fnv1a_64_str(&key);
+    Ok(state_dir()?.join(format!("budget-{hash:016x}.json")))
 }
 
 pub fn parse_config_with_migration(raw: &str) -> Result<(Config, bool), String> {
@@ -351,12 +391,78 @@ pub fn parse_config_with_migration(raw: &str) -> Result<(Config, bool), String> 
     };
     let mut migrated = false;
     let schema_ver = obj.get("schemaVersion").and_then(|v| v.as_u64()).unwrap_or(0);
+    let was_proxy = obj.get("sshUser").and_then(|v| v.as_str()) == Some("fetcher")
+        || obj.contains_key("knownHosts")
+        || obj
+            .get("regions")
+            .and_then(|r| r.as_object())
+            .is_some_and(|m| m.values().any(|rv| rv.get("zone").is_some() && rv.get("zones").is_none()));
     let has_legacy_budget_keys =
         obj.contains_key("budgetCommand") || obj.contains_key("budgetConfig") || obj.contains_key("budgetState");
 
-    if schema_ver < CURRENT_SCHEMA_VERSION as u64 || has_legacy_budget_keys {
+    if schema_ver < CURRENT_SCHEMA_VERSION as u64 || was_proxy || has_legacy_budget_keys {
         migrated = true;
         obj.insert("schemaVersion".to_string(), json!(CURRENT_SCHEMA_VERSION));
+
+        if was_proxy {
+            obj.remove("knownHosts");
+            if obj.get("sshUser").and_then(|v| v.as_str()) == Some("fetcher") {
+                obj.insert("sshUser".to_string(), json!(default_ssh_user()));
+            }
+            if obj.get("machineType").and_then(|v| v.as_str()) == Some("e2-micro") {
+                obj.insert("machineType".to_string(), json!(default_machine_type()));
+            }
+            if let Some(gb) = obj.get("diskSizeGb").and_then(|v| v.as_u64()) {
+                if gb < 15 {
+                    obj.insert("diskSizeGb".to_string(), json!(default_disk_size_gb()));
+                }
+            }
+            if let Some(img_proj) = obj.remove("imageProject") {
+                obj.entry("baseImageProject".to_string()).or_insert(img_proj);
+            }
+            if let Some(img_fam) = obj.remove("imageFamily") {
+                obj.entry("baseImageFamily".to_string()).or_insert(img_fam);
+            }
+            let defaults = default_regions();
+            if let Some(regions_obj) = obj.get_mut("regions").and_then(|r| r.as_object_mut()) {
+                for (alias, rval) in regions_obj.iter_mut() {
+                    if let Some(robj) = rval.as_object_mut() {
+                        robj.remove("instance");
+                        robj.remove("port");
+                        if robj.get("zones").is_none() {
+                            if let Some(zone_str) =
+                                robj.remove("zone").and_then(|z| z.as_str().map(|s| s.to_string()))
+                            {
+                                if let Some(def_rc) = defaults.get(alias) {
+                                    if def_rc.zones.contains(&zone_str) {
+                                        let mut ordered = vec![zone_str.clone()];
+                                        for z in &def_rc.zones {
+                                            if z != &zone_str {
+                                                ordered.push(z.clone());
+                                            }
+                                        }
+                                        robj.insert("zones".to_string(), json!(ordered));
+                                    } else {
+                                        robj.insert("zones".to_string(), json!([zone_str]));
+                                    }
+                                } else {
+                                    robj.insert("zones".to_string(), json!([zone_str]));
+                                }
+                            }
+                        } else {
+                            robj.remove("zone");
+                        }
+                    }
+                }
+                for (alias, def_rc) in defaults {
+                    if !regions_obj.contains_key(&alias) {
+                        if let Ok(v) = serde_json::to_value(def_rc) {
+                            regions_obj.insert(alias, v);
+                        }
+                    }
+                }
+            }
+        }
 
         let legacy_cmd = obj
             .remove("budgetCommand")
@@ -371,7 +477,9 @@ pub fn parse_config_with_migration(raw: &str) -> Result<(Config, bool), String> 
             .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
             .unwrap_or_default();
 
-        if !obj.contains_key("budget") && (!legacy_cmd.is_empty() || !legacy_state.is_empty()) {
+        if !obj.contains_key("budget")
+            && (has_legacy_budget_keys || schema_ver == 2 || was_proxy)
+        {
             obj.insert(
                 "budget".to_string(),
                 json!({
@@ -388,6 +496,15 @@ pub fn parse_config_with_migration(raw: &str) -> Result<(Config, bool), String> 
     let mut cfg: Config = serde_json::from_value(val).map_err(|e| format!("failed parsing config: {e}"))?;
     if cfg.max_workers == 0 {
         cfg.max_workers = default_max_workers();
+    }
+    if cfg.controller_id.trim().is_empty() {
+        cfg.controller_id = generate_controller_id()?;
+        migrated = true;
+    } else if !is_valid_controller_id(&cfg.controller_id) {
+        return Err(format!(
+            "invalid controllerId {:?} (expected 4..32 lowercase ASCII letters, digits, or '-')",
+            cfg.controller_id
+        ));
     }
     Ok((cfg, migrated))
 }
@@ -412,8 +529,9 @@ pub fn load_config() -> Result<Config, String> {
     };
     if let Some(proj) = env::var_os("CLOUD_FETCH_PROJECT") {
         let trimmed = proj.to_string_lossy().trim().to_string();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && trimmed != cfg.project {
             cfg.project = trimmed;
+            cfg.project_overridden_by_env = true;
         }
     }
     Ok(cfg)

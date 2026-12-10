@@ -1049,7 +1049,10 @@ impl Provider for GcpProvider {
             let net_flag = format!("--network-interface=network-tier={}", self.cfg.network_tier);
             let img_fam_flag = format!("--image-family={}", self.cfg.base_image_family);
             let img_proj_flag = format!("--image-project={}", self.cfg.base_image_project);
-            let labels_flag = format!("--labels=managed-by=cloud-fetch-bake,cloud-fetch-attempt={attempt_id}");
+            let labels_flag = format!(
+                "--labels=managed-by=cloud-fetch-bake,cloud-fetch-controller={},cloud-fetch-attempt={attempt_id}",
+                self.cfg.controller_id
+            );
             let res = gcloud_cancelable(
                 &self.cfg,
                 &[
@@ -1283,8 +1286,8 @@ impl Provider for GcpProvider {
             let disk_type_flag = format!("--boot-disk-type={}", self.cfg.disk_type);
             let net_flag = format!("--network-interface=network-tier={}", self.cfg.network_tier);
             let labels_flag = format!(
-                "--labels=managed-by=cloud-fetch-runner,cloud-fetch-run={},cloud-fetch-attempt={},cloud-fetch-region={},cloud-fetch-shard={}",
-                spec.run_id, spec.attempt_id, spec.region_alias, spec.shard
+                "--labels=managed-by=cloud-fetch-runner,cloud-fetch-controller={},cloud-fetch-run={},cloud-fetch-attempt={},cloud-fetch-region={},cloud-fetch-shard={}",
+                self.cfg.controller_id, spec.run_id, spec.attempt_id, spec.region_alias, spec.shard
             );
             let res = gcloud_cancelable(
                 &self.cfg,
@@ -1423,15 +1426,13 @@ impl Provider for GcpProvider {
     }
 
     fn list_managed_vms(&self) -> Result<Vec<InstanceInfo>, (String, i32)> {
+        let filter = format!(
+            "--filter=(labels.managed-by=cloud-fetch-runner OR labels.managed-by=cloud-fetch-bake) AND labels.cloud-fetch-controller={}",
+            self.cfg.controller_id
+        );
         let stdout = gcloud_checked(
             &self.cfg,
-            &[
-                "compute",
-                "instances",
-                "list",
-                "--filter=labels.managed-by=cloud-fetch-runner OR labels.managed-by=cloud-fetch-bake",
-                "--format=json",
-            ],
+            &["compute", "instances", "list", &filter, "--format=json"],
             60,
             4,
         )?;
@@ -1519,6 +1520,16 @@ impl Provider for GcpProvider {
                 4,
             ));
         }
+        if info.labels.get("cloud-fetch-controller").map(|s| s.as_str()) != Some(self.cfg.controller_id.as_str()) {
+            return Err((
+                format!(
+                    "refusing to stop {instance_id} ({zone}): label cloud-fetch-controller={:?} != {:?}",
+                    info.labels.get("cloud-fetch-controller"),
+                    self.cfg.controller_id
+                ),
+                4,
+            ));
+        }
         let zone_flag = format!("--zone={zone}");
         let mut args = vec!["compute", "instances", "stop", instance_id, &zone_flag];
         if !wait {
@@ -1557,6 +1568,16 @@ impl Provider for GcpProvider {
                 format!(
                     "refusing to delete {instance_id} ({zone}): label managed-by={:?} != {expected_managed_by:?}",
                     info.labels.get("managed-by")
+                ),
+                4,
+            ));
+        }
+        if info.labels.get("cloud-fetch-controller").map(|s| s.as_str()) != Some(self.cfg.controller_id.as_str()) {
+            return Err((
+                format!(
+                    "refusing to delete {instance_id} ({zone}): label cloud-fetch-controller={:?} != {:?}",
+                    info.labels.get("cloud-fetch-controller"),
+                    self.cfg.controller_id
                 ),
                 4,
             ));

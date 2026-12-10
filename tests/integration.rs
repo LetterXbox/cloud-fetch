@@ -1,8 +1,13 @@
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use cloud_fetch::budget::{
+    enforce_budget_gate, has_usable_budget_observation_for_config, is_hard_budget_reached, is_over_budget,
+    BudgetSnapshot,
+};
 use cloud_fetch::commands::{cmd_init, subcommand_usage};
 use cloud_fetch::config::{
-    default_regions, parse_config_with_migration, resolve_region, BudgetMode, Config, CURRENT_SCHEMA_VERSION,
+    default_regions, load_config, parse_config_with_migration, resolve_region, scoped_budget_state_path,
+    BudgetConfig, BudgetMode, Config, CURRENT_SCHEMA_VERSION,
 };
 use cloud_fetch::gcp::{classify_gcp_error, instance_stopped_age_secs, parse_instance_json};
 use cloud_fetch::locks::{
@@ -14,11 +19,12 @@ use cloud_fetch::runner::{
     build_rsync_upload_args, check_source_merged, cleanup_run_checkpoints, escape_rsync_literal,
     expand_placeholders, extract_and_validate_pull_tar_file, parse_env_file_contents, parse_run_args,
     pattern_matches_rel_path, publish_under_root_fd, validate_env_key, validate_exact_rel_path,
-    validate_pull_pattern, OwnershipTracker,
+    validate_pull_pattern, OwnershipTracker, WorkerSummary,
 };
 use cloud_fetch::ssh::{
-    build_bake_tarball, build_rsync_ssh_command, format_expiring_gce_ssh_key, parse_guest_attribute_ed25519_key,
-    parse_serial_ed25519_host_key, shell_single_quote, validate_ed25519_wire_key, write_ephemeral_known_hosts,
+    build_bake_tarball, build_rsync_ssh_command, ensure_ssh_keypair, format_expiring_gce_ssh_key,
+    parse_guest_attribute_ed25519_key, parse_serial_ed25519_host_key, shell_single_quote,
+    validate_ed25519_wire_key, write_ephemeral_known_hosts,
 };
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -203,13 +209,42 @@ fn test_parse_run_args_defaults_and_sharding() {
 }
 
 #[test]
-fn test_cleanup_run_checkpoints_removes_run_and_empty_parent() {
+fn test_cleanup_run_checkpoints_removes_superseded_and_preserves_unpulled() {
     let tmp = tempfile::tempdir().unwrap();
     let ckpt_dir = tmp.path().join(".cloud-fetch-checkpoints/abc123/shard-1");
     fs::create_dir_all(&ckpt_dir).unwrap();
-    fs::write(ckpt_dir.join("partial.csv"), "a,b\n").unwrap();
+    fs::write(ckpt_dir.join("pulled.csv"), "a,b\n").unwrap();
+    fs::write(ckpt_dir.join("only_in_ckpt.csv"), "x,y\n").unwrap();
 
-    cleanup_run_checkpoints(tmp.path(), "abc123");
+    let summary = WorkerSummary {
+        shard: 1,
+        shards: 1,
+        region: "us".to_string(),
+        zone: "us-east4-a".to_string(),
+        vm_name: "vm-1".to_string(),
+        instance_id: None,
+        ip: None,
+        exit_code: 0,
+        timed_out: false,
+        cancelled: false,
+        preempted: false,
+        pulled_files: vec!["pulled.csv".to_string()],
+        last_checkpoint: Some(ckpt_dir.to_string_lossy().into_owned()),
+        checkpoint_errors: Vec::new(),
+        cleaned_up: true,
+        retained_for_recovery: false,
+        error: None,
+    };
+
+    cleanup_run_checkpoints(tmp.path(), "abc123", &[summary]);
+    assert!(!ckpt_dir.join("pulled.csv").exists());
+    assert!(
+        ckpt_dir.join("only_in_ckpt.csv").is_file(),
+        "un-pulled checkpoint file must be preserved"
+    );
+
+    fs::remove_file(ckpt_dir.join("only_in_ckpt.csv")).unwrap();
+    cleanup_run_checkpoints(tmp.path(), "abc123", &[]);
     assert!(!tmp.path().join(".cloud-fetch-checkpoints/abc123").exists());
     assert!(!tmp.path().join(".cloud-fetch-checkpoints").exists());
 }
@@ -413,6 +448,11 @@ fn test_host_key_parsing_and_known_hosts() {
         parse_guest_attribute_ed25519_key(&ga).as_deref(),
         Some(format!("ssh-ed25519 {blob1}").as_str())
     );
+    let ga_bare = format!(r#"{{"items":[{{"namespace":"hostkeys","key":"ssh-ed25519","value":"{blob2}"}}]}}"#);
+    assert_eq!(
+        parse_guest_attribute_ed25519_key(&ga_bare).as_deref(),
+        Some(format!("ssh-ed25519 {blob2}").as_str())
+    );
 
     let serial = format!(
         "-----BEGIN SSH HOST KEY KEYS-----\nssh-ed25519 {blob1}\n-----END SSH HOST KEY KEYS-----\n\
@@ -595,4 +635,146 @@ fn test_check_source_merged_enforces_origin_default_scope() {
     )
     .unwrap();
     assert!(!parsed_override.require_merged);
+}
+
+#[test]
+fn test_r1_regressions_v1_v2_migration_budget_isolation_controller_and_ssh_perms() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let v1_proxy = r#"{
+      "project": "legacy-proj",
+      "sshUser": "fetcher",
+      "machineType": "e2-micro",
+      "diskSizeGb": 10,
+      "knownHosts": "/tmp/old-kh",
+      "imageProject": "debian-cloud",
+      "imageFamily": "debian-12",
+      "regions": {
+        "us": { "region": "us-east4", "zone": "us-east4-b", "instance": "old-vm", "port": 1080 }
+      }
+    }"#;
+    let (v1_cfg, v1_mig) = parse_config_with_migration(v1_proxy).unwrap();
+    assert!(v1_mig);
+    assert_eq!(v1_cfg.ssh_user, "runner");
+    assert_eq!(v1_cfg.machine_type, "e2-medium");
+    assert_eq!(v1_cfg.disk_size_gb, 25);
+    assert_eq!(v1_cfg.regions["us"].zones[0], "us-east4-b");
+    assert_eq!(v1_cfg.budget.mode, BudgetMode::Command);
+    assert!(!v1_cfg.controller_id.is_empty());
+
+    let v2_only_budget_cfg = r#"{
+      "schemaVersion": 2,
+      "project": "proj-v2",
+      "budgetConfig": "/etc/custom-budget/config.json"
+    }"#;
+    let (v2_cfg, v2_mig) = parse_config_with_migration(v2_only_budget_cfg).unwrap();
+    assert!(v2_mig);
+    assert_eq!(v2_cfg.budget.mode, BudgetMode::Command);
+    assert_eq!(v2_cfg.budget.config_path, "/etc/custom-budget/config.json");
+    assert!(enforce_budget_gate(&v2_cfg).is_err());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let prev_state = std::env::var_os("CLOUD_FETCH_STATE");
+    std::env::set_var("CLOUD_FETCH_STATE", tmp.path());
+    let cfg_a = Config {
+        project: "proj-a".to_string(),
+        controller_id: "aaaa1111bbbb".to_string(),
+        budget: BudgetConfig {
+            mode: BudgetMode::GcpPubsub,
+            subscription: "sub-a".to_string(),
+            ..BudgetConfig::default()
+        },
+        ..Config::default()
+    };
+    let cfg_b = Config {
+        project: "proj-b".to_string(),
+        controller_id: "aaaa1111bbbb".to_string(),
+        budget: BudgetConfig {
+            mode: BudgetMode::GcpPubsub,
+            subscription: "sub-a".to_string(),
+            ..BudgetConfig::default()
+        },
+        ..Config::default()
+    };
+    assert_ne!(
+        scoped_budget_state_path(&cfg_a).unwrap(),
+        scoped_budget_state_path(&cfg_b).unwrap()
+    );
+    let snap_a = BudgetSnapshot {
+        pulled_at: Some(1_700_000_000.0),
+        publish_time: Some("2026-12-10T00:00:00Z".to_string()),
+        cost: Some(120.0),
+        budget: Some(100.0),
+        interval: Some(chrono::Utc::now().to_rfc3339()),
+        currency: Some("USD".to_string()),
+        project: Some("proj-a".to_string()),
+        subscription: Some("sub-a".to_string()),
+        over_flag: false,
+    };
+    assert!(has_usable_budget_observation_for_config(&cfg_a, &snap_a));
+    assert!(is_over_budget(&cfg_a, &snap_a));
+    assert!(is_hard_budget_reached(&cfg_a, &snap_a));
+    assert!(!has_usable_budget_observation_for_config(&cfg_b, &snap_a));
+    assert!(!is_over_budget(&cfg_b, &snap_a));
+    assert!(!is_hard_budget_reached(&cfg_b, &snap_a));
+
+    let cfg_file = tmp.path().join("init-rel-cfg.json");
+    let prev_cfg = std::env::var_os("CLOUD_FETCH_CONFIG");
+    std::env::set_var("CLOUD_FETCH_CONFIG", &cfg_file);
+    let rel_err = cmd_init(&[
+        "--project".into(),
+        "demo-project-123".into(),
+        "--budget-mode".into(),
+        "command".into(),
+        "--budget-command".into(),
+        "./relative-budget".into(),
+    ]);
+    assert!(rel_err.is_err());
+
+    fs::write(
+        &cfg_file,
+        r#"{"schemaVersion":3,"project":"base-proj","controllerId":"aaaa1111bbbb"}"#,
+    )
+    .unwrap();
+    let prev_proj = std::env::var_os("CLOUD_FETCH_PROJECT");
+    std::env::set_var("CLOUD_FETCH_PROJECT", "override-proj");
+    let loaded = load_config().unwrap();
+    assert_eq!(loaded.project, "override-proj");
+    assert!(loaded.project_overridden_by_env);
+
+    let mut no_ctrl = Config {
+        project: "base-proj".to_string(),
+        ..Config::default()
+    };
+    no_ctrl.controller_id.clear();
+    assert!(build_provider(&no_ctrl).is_err());
+
+    let shared_dir = tmp.path().join("shared-keys");
+    fs::create_dir_all(&shared_dir).unwrap();
+    fs::set_permissions(&shared_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let key_path = shared_dir.join("id_ed25519");
+    let blob = make_ed25519_blob(0x44);
+    fs::write(&key_path, "dummy-private-key\n").unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(shared_dir.join("id_ed25519.pub"), format!("ssh-ed25519 {blob} test\n")).unwrap();
+    let pub_out = ensure_ssh_keypair(&key_path, "test").unwrap();
+    assert!(pub_out.starts_with("ssh-ed25519 "));
+    let dir_mode = fs::metadata(&shared_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o755, "existing key parent dir mode must not be altered");
+
+    if let Some(v) = prev_proj {
+        std::env::set_var("CLOUD_FETCH_PROJECT", v);
+    } else {
+        std::env::remove_var("CLOUD_FETCH_PROJECT");
+    }
+    if let Some(v) = prev_cfg {
+        std::env::set_var("CLOUD_FETCH_CONFIG", v);
+    } else {
+        std::env::remove_var("CLOUD_FETCH_CONFIG");
+    }
+    if let Some(v) = prev_state {
+        std::env::set_var("CLOUD_FETCH_STATE", v);
+    } else {
+        std::env::remove_var("CLOUD_FETCH_STATE");
+    }
 }

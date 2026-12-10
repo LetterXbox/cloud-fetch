@@ -1,4 +1,4 @@
-use crate::config::{Config, RegionConfig};
+use crate::config::{is_valid_controller_id, Config, RegionConfig};
 use crate::gcp::GcpProvider;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -138,6 +138,12 @@ pub fn build_provider(cfg: &Config) -> Result<Box<dyn Provider>, (String, i32)> 
                 return Err((
                     "no GCP project configured; run `cloud-fetch init --project <PROJECT_ID>` or set CLOUD_FETCH_PROJECT"
                         .to_string(),
+                    2,
+                ));
+            }
+            if !is_valid_controller_id(&cfg.controller_id) {
+                return Err((
+                    "no valid controllerId configured; run `cloud-fetch init` first".to_string(),
                     2,
                 ));
             }
