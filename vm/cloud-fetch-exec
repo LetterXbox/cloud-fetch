@@ -1,0 +1,357 @@
+#!/usr/bin/python3 -I
+import base64
+import errno
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+WORK_ROOT = Path("/home/runner/work")
+MAX_SPEC_BYTES = 32 * 1024 * 1024
+ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+BLOCKED_ENV_KEYS = frozenset({
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "BASH_ENV",
+    "ENV",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+})
+
+
+def fail(msg, code=2):
+    sys.stderr.write(f"cloud-fetch-exec: {msg}\n")
+    sys.stderr.flush()
+    return code
+
+
+def verify_tmpfs(path):
+    target = os.path.realpath(path)
+    best_mount = None
+    best_fstype = None
+    with open("/proc/self/mountinfo", "r", encoding="utf-8") as handle:
+        for line in handle:
+            parts = line.split(" - ", 1)
+            if len(parts) != 2:
+                continue
+            left = parts[0].split()
+            right = parts[1].split()
+            if len(left) < 5 or not right:
+                continue
+            mount_point = left[4].replace("\\040", " ")
+            fstype = right[0]
+            if target == mount_point or target.startswith(mount_point.rstrip("/") + "/"):
+                if best_mount is None or len(mount_point) > len(best_mount):
+                    best_mount = mount_point
+                    best_fstype = fstype
+    if best_fstype != "tmpfs":
+        raise RuntimeError(f"{path} is not backed by tmpfs (got {best_fstype!r})")
+
+
+def validate_rel_path(raw, allow_empty=False):
+    if not isinstance(raw, str):
+        raise ValueError("path must be a string")
+    if "\x00" in raw:
+        raise ValueError("path contains NUL")
+    if raw == "" or raw == ".":
+        if allow_empty:
+            return Path(".")
+        raise ValueError("empty relative path")
+    if raw.startswith("/") or raw.startswith("\\"):
+        raise ValueError(f"absolute path not allowed: {raw!r}")
+    rel = Path(raw)
+    for part in rel.parts:
+        if part in ("", ".", ".."):
+            raise ValueError(f"disallowed path component in {raw!r}")
+    return rel
+
+
+def ensure_inside_root(root_real, candidate_path):
+    resolved = Path(os.path.realpath(candidate_path))
+    if resolved != root_real and root_real not in resolved.parents:
+        raise ValueError(f"path escapes work root: {candidate_path}")
+    return resolved
+
+
+def ensure_safe_parent_dir(root_real, rel_path):
+    cur = root_real
+    for part in rel_path.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"refusing symlink parent directory: {cur}")
+        if cur.exists() and not cur.is_dir():
+            raise ValueError(f"parent path is not a directory: {cur}")
+        cur.mkdir(exist_ok=True)
+        ensure_inside_root(root_real, cur)
+    return cur
+
+
+def secure_wipe_file(path):
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        size = os.fstat(fd).st_size
+        if size > 0:
+            chunk = b"\x00" * min(size, 65536)
+            remaining = size
+            while remaining > 0:
+                to_write = chunk if remaining >= len(chunk) else b"\x00" * remaining
+                os.write(fd, to_write)
+                remaining -= len(to_write)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def pgid_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as err:
+        return err.errno != errno.ESRCH
+
+
+def terminate_pgid(proc):
+    if proc is None:
+        return True
+    pgid = proc.pid
+    leader_done = proc.poll() is not None
+    if not leader_done or pgid_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            pass
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        done = proc.poll() is not None
+        if done and not pgid_alive(pgid):
+            return True
+        time.sleep(0.05)
+    if proc.poll() is None or pgid_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            pass
+    kill_deadline = time.monotonic() + 2.0
+    while time.monotonic() < kill_deadline:
+        done = proc.poll() is not None
+        if done and not pgid_alive(pgid):
+            return True
+        time.sleep(0.05)
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.SubprocessError:
+        pass
+    still_alive = proc.poll() is None or pgid_alive(pgid)
+    if still_alive:
+        sys.stderr.write(f"cloud-fetch-exec: warning: process group {pgid} survived SIGKILL\n")
+        sys.stderr.flush()
+    return not still_alive
+
+
+def wait_supervised(proc, deadline, initial_ppid, received_signal):
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            if pgid_alive(proc.pid):
+                if not terminate_pgid(proc):
+                    return 1, False, False
+            return rc, False, False
+        if received_signal[0]:
+            terminate_pgid(proc)
+            return 128 + received_signal[0], False, True
+        if initial_ppid != 1 and os.getppid() != initial_ppid:
+            terminate_pgid(proc)
+            return 143, False, True
+        if deadline is not None and time.monotonic() >= deadline:
+            terminate_pgid(proc)
+            return 124, True, False
+        time.sleep(0.1)
+
+
+def main():
+    raw = sys.stdin.buffer.read(MAX_SPEC_BYTES + 1)
+    if len(raw) > MAX_SPEC_BYTES:
+        return fail("job spec exceeds 32 MiB limit", 2)
+    try:
+        spec = json.loads(raw.decode("utf-8"))
+    except Exception as err:
+        return fail(f"invalid job spec JSON: {err}", 2)
+    if not isinstance(spec, dict):
+        return fail("job spec must be an object", 2)
+
+    command = spec.get("command")
+    if not isinstance(command, list) or not command or not all(isinstance(x, str) and "\x00" not in x for x in command):
+        return fail("command must be a non-empty list of strings", 2)
+
+    setup = spec.get("setup")
+    if setup is not None and (not isinstance(setup, str) or "\x00" in setup):
+        return fail("setup must be a string", 2)
+
+    timeout_secs = spec.get("timeoutSecs")
+    deadline = None
+    if timeout_secs is not None:
+        if not isinstance(timeout_secs, (int, float)) or timeout_secs <= 0:
+            return fail("timeoutSecs must be positive", 2)
+        deadline = time.monotonic() + float(timeout_secs)
+
+    if WORK_ROOT.is_symlink():
+        return fail("work root must not be a symlink", 2)
+    WORK_ROOT.mkdir(parents=True, exist_ok=True)
+    root_real = Path(os.path.realpath(WORK_ROOT))
+
+    try:
+        workdir_rel = validate_rel_path(spec.get("workdir") or "", allow_empty=True)
+    except ValueError as err:
+        return fail(str(err), 2)
+
+    cwd = root_real if workdir_rel == Path(".") else root_real / workdir_rel
+    if cwd.is_symlink() or not cwd.exists() or not cwd.is_dir():
+        return fail(f"workdir does not exist: {workdir_rel}", 2)
+    try:
+        cwd = ensure_inside_root(root_real, cwd)
+    except ValueError as err:
+        return fail(str(err), 2)
+
+    env_map = spec.get("env") or {}
+    if not isinstance(env_map, dict):
+        return fail("env must be an object", 2)
+    child_env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/home/runner",
+        "USER": "runner",
+        "LOGNAME": "runner",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "UV_CACHE_DIR": "/home/runner/.cache/uv",
+    }
+    for k, v in env_map.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            return fail("env keys and values must be strings", 2)
+        if not ENV_KEY_RE.match(k) or k in BLOCKED_ENV_KEYS or "\x00" in v:
+            return fail(f"disallowed environment variable: {k!r}", 2)
+        child_env[k] = v
+
+    secret_entries = spec.get("secrets") or []
+    if not isinstance(secret_entries, list):
+        return fail("secrets must be a list", 2)
+
+    initial_ppid = os.getppid()
+    secret_dir = None
+    secret_files = []
+    secret_links = []
+    active_proc = None
+    received_signal = [0]
+
+    def on_signal(signum, _frame):
+        received_signal[0] = signum
+        if active_proc is not None and active_proc.poll() is None:
+            forward_sig = signal.SIGTERM if signum == signal.SIGHUP else signum
+            try:
+                os.killpg(active_proc.pid, forward_sig)
+            except OSError:
+                pass
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGHUP, on_signal)
+
+    try:
+        if secret_entries:
+            verify_tmpfs("/dev/shm")
+            secret_dir = Path("/dev/shm") / f"cf-secrets-{os.getpid()}-{secrets.token_hex(8)}"
+            secret_dir.mkdir(mode=0o700, exist_ok=False)
+            os.chmod(secret_dir, 0o700)
+            for idx, item in enumerate(secret_entries):
+                if not isinstance(item, dict):
+                    return fail("secret item must be an object", 2)
+                rel = validate_rel_path(item.get("relPath", ""), allow_empty=False)
+                b64 = item.get("contentBase64")
+                if not isinstance(b64, str):
+                    return fail("secret contentBase64 must be a string", 2)
+                data = base64.b64decode(b64.encode("ascii"), validate=True)
+                parent = ensure_safe_parent_dir(root_real, rel)
+                link_path = parent / rel.name
+                if link_path.exists() or link_path.is_symlink():
+                    if link_path.is_dir() and not link_path.is_symlink():
+                        return fail(f"secret target is an existing directory: {rel}", 2)
+                    link_path.unlink()
+                target_file = secret_dir / f"s-{idx}"
+                fd = os.open(target_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                try:
+                    os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, "wb") as handle:
+                        fd = -1
+                        handle.write(data)
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+                secret_files.append(target_file)
+                os.symlink(target_file, link_path)
+                secret_links.append(link_path)
+
+        if setup and setup.strip():
+            active_proc = subprocess.Popen(
+                ["/bin/bash", "-euo", "pipefail", "-c", setup],
+                cwd=str(cwd),
+                env=child_env,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            rc, timed_out, cancelled = wait_supervised(active_proc, deadline, initial_ppid, received_signal)
+            active_proc = None
+            if timed_out or cancelled or rc != 0:
+                return rc if rc >= 0 else 128 + abs(rc)
+
+        active_proc = subprocess.Popen(
+            command,
+            cwd=str(cwd),
+            env=child_env,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        rc, _, _ = wait_supervised(active_proc, deadline, initial_ppid, received_signal)
+        active_proc = None
+        if rc < 0:
+            return 128 + abs(rc)
+        return rc
+    except Exception as err:
+        return fail(str(err), 1)
+    finally:
+        terminate_pgid(active_proc)
+        for link in secret_links:
+            try:
+                if link.is_symlink():
+                    link.unlink()
+            except OSError:
+                pass
+        for sf in secret_files:
+            secure_wipe_file(sf)
+        if secret_dir is not None:
+            shutil.rmtree(secret_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

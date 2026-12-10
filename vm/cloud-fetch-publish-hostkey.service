@@ -1,0 +1,11 @@
+[Unit]
+Description=Publish SSH ed25519 host key to GCE Guest Attributes and serial console
+After=ssh.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cloud-fetch-publish-hostkey
+
+[Install]
+WantedBy=multi-user.target

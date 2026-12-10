@@ -1,0 +1,10 @@
+[Unit]
+Description=Run cloud-fetch enforce every 30 minutes
+
+[Timer]
+OnBootSec=7min
+OnUnitActiveSec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

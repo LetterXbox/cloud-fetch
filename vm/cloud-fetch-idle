@@ -1,0 +1,269 @@
+#!/usr/bin/python3 -I
+import errno
+import fcntl
+import json
+import os
+import pwd
+import shutil
+import stat
+import subprocess
+import sys
+import syslog
+import tempfile
+import time
+from pathlib import Path
+
+CTL_DIR = Path("/var/lib/cloud-fetch-ctl")
+LOCK = CTL_DIR / "lock"
+STAMP = Path("/run/cloud-fetch-last-active")
+STOPPING = Path("/run/cloud-fetch-stopping")
+CONFIG_FILE = Path("/etc/default/cloud-fetch-idle")
+DEFAULT_IDLE_SECONDS = 240
+MIN_IDLE_SECONDS = 30
+MAX_IDLE_SECONDS = 3600
+MIN_BOOT_GRACE_SECONDS = 120
+HANDSHAKE_GRACE_SECONDS = 30
+STOP_TTL_SECONDS = 60
+
+
+def log(level, message):
+    syslog.openlog("cloud-fetch-idle", syslog.LOG_PID, syslog.LOG_DAEMON)
+    syslog.syslog(level, message)
+    syslog.closelog()
+
+
+def monotonic_now():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+
+
+def load_idle_seconds():
+    raw = os.environ.get("CLOUD_FETCH_IDLE_SECONDS")
+    if raw is None and CONFIG_FILE.exists():
+        try:
+            fd = os.open(CONFIG_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                st = os.fstat(fd)
+                if stat.S_ISREG(st.st_mode) and st.st_uid == 0 and st.st_size <= 4096:
+                    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                        fd = -1
+                        for line in handle:
+                            line = line.strip()
+                            if not line or line.startswith("#"):
+                                continue
+                            if line.startswith("CLOUD_FETCH_IDLE_SECONDS="):
+                                raw = line.split("=", 1)[1].strip().strip("\"'")
+                                break
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        except OSError as err:
+            log(syslog.LOG_WARNING, f"failed to read {CONFIG_FILE}: {err}")
+    if raw is None:
+        return DEFAULT_IDLE_SECONDS
+    try:
+        val = int(raw)
+    except ValueError:
+        log(syslog.LOG_WARNING, f"invalid CLOUD_FETCH_IDLE_SECONDS={raw!r}; using {DEFAULT_IDLE_SECONDS}")
+        return DEFAULT_IDLE_SECONDS
+    if val < MIN_IDLE_SECONDS or val > MAX_IDLE_SECONDS:
+        log(syslog.LOG_WARNING, f"out-of-range CLOUD_FETCH_IDLE_SECONDS={val}; using {DEFAULT_IDLE_SECONDS}")
+        return DEFAULT_IDLE_SECONDS
+    return val
+
+
+def write_json_atomic(path, data, mode=0o600):
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def read_json_safe(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_size > 4096:
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            data = json.loads(handle.read(4097).decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def privsep_uids():
+    uids = {0}
+    for name in ("sshd", "_sshd"):
+        try:
+            uids.add(pwd.getpwnam(name).pw_uid)
+        except KeyError:
+            pass
+    return uids
+
+
+def runner_uid():
+    try:
+        return pwd.getpwnam("runner").pw_uid
+    except KeyError:
+        return None
+
+
+def has_active_session_or_job():
+    ignored = privsep_uids()
+    run_uid = runner_uid()
+    try:
+        entries = os.listdir("/proc")
+    except OSError as err:
+        log(syslog.LOG_WARNING, f"cannot list /proc: {err}")
+        return True
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/comm", "r", encoding="utf-8", errors="ignore") as handle:
+                comm = handle.read().strip()
+            with open(f"/proc/{entry}/status", "r", encoding="utf-8", errors="ignore") as handle:
+                for line in handle:
+                    if line.startswith("Uid:"):
+                        parts = line.split()
+                        if len(parts) >= 3:
+                            ruid, euid = int(parts[1]), int(parts[2])
+                            if run_uid is not None and (ruid == run_uid or euid == run_uid):
+                                if comm not in ("systemd", "(sd-pam)"):
+                                    return True
+                            if comm in ("sshd-session", "sshd") and (ruid not in ignored or euid not in ignored):
+                                return True
+                        break
+        except OSError as err:
+            if err.errno in (errno.ENOENT, errno.ESRCH):
+                continue
+            log(syslog.LOG_WARNING, f"failed inspecting /proc/{entry}: {err}")
+            return True
+    return False
+
+
+def has_established_ssh_socket():
+    ss_bin = shutil.which("ss") or "/usr/sbin/ss"
+    try:
+        res = subprocess.run(
+            [ss_bin, "-Htn", "state", "established", "( sport = :22 )"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as err:
+        log(syslog.LOG_WARNING, f"ss probe failed: {err}")
+        return False
+    if res.returncode != 0:
+        log(syslog.LOG_WARNING, f"ss returned {res.returncode}: {res.stderr.strip()}")
+        return False
+    return any(line.strip() for line in res.stdout.splitlines())
+
+
+def evaluate_idle_step(now, bid, idle_limit, stamp, auth_active, socket_active):
+    if auth_active or not stamp or stamp.get("bootId") != bid:
+        return "touch", {"bootId": bid, "mono": now}
+
+    grace = min(MIN_BOOT_GRACE_SECONDS, idle_limit)
+    if now < grace:
+        return "wait", None
+
+    try:
+        last_active = float(stamp["mono"])
+    except (KeyError, TypeError, ValueError):
+        return "touch", {"bootId": bid, "mono": now}
+
+    idle = now - last_active
+    if idle < idle_limit:
+        if "handshakeStart" in stamp:
+            return "touch", {"bootId": bid, "mono": last_active}
+        return "wait", None
+
+    if socket_active:
+        hs_start = stamp.get("handshakeStart")
+        if hs_start is None:
+            return "touch", {"bootId": bid, "mono": last_active, "handshakeStart": now}
+        try:
+            hs_elapsed = now - float(hs_start)
+        except (TypeError, ValueError):
+            hs_elapsed = HANDSHAKE_GRACE_SECONDS
+        if 0 <= hs_elapsed < HANDSHAKE_GRACE_SECONDS:
+            return "wait", None
+
+    return "poweroff", int(idle)
+
+
+def main():
+    CTL_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(CTL_DIR, 0o700)
+    lock_fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+
+        now = monotonic_now()
+        bid = boot_id()
+        idle_limit = load_idle_seconds()
+
+        stopping = read_json_safe(STOPPING)
+        if stopping and stopping.get("bootId") == bid:
+            age = now - float(stopping.get("mono", -1))
+            if 0 <= age < STOP_TTL_SECONDS:
+                return 0
+
+        stamp = read_json_safe(STAMP)
+        action, payload = evaluate_idle_step(
+            now=now,
+            bid=bid,
+            idle_limit=idle_limit,
+            stamp=stamp,
+            auth_active=has_active_session_or_job(),
+            socket_active=has_established_ssh_socket(),
+        )
+        if action == "touch":
+            write_json_atomic(STAMP, payload, mode=0o600)
+            return 0
+        if action == "wait":
+            return 0
+
+        if has_active_session_or_job():
+            write_json_atomic(STAMP, {"bootId": bid, "mono": now}, mode=0o600)
+            return 0
+
+        write_json_atomic(STOPPING, {"bootId": bid, "mono": now}, mode=0o600)
+        systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
+        res = subprocess.run([systemctl, "poweroff", "--no-block"], capture_output=True, text=True)
+        if res.returncode != 0:
+            try:
+                STOPPING.unlink()
+            except FileNotFoundError:
+                pass
+            log(syslog.LOG_ERR, f"poweroff failed: {res.stderr.strip()}")
+            return 1
+        log(syslog.LOG_INFO, f"idle for {payload}s (limit {idle_limit}s); powering off")
+        return 0
+    finally:
+        os.close(lock_fd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

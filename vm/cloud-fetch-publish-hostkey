@@ -1,0 +1,30 @@
+#!/bin/bash
+set -euo pipefail
+
+pub_file="/etc/ssh/ssh_host_ed25519_key.pub"
+if [[ ! -f $pub_file ]]; then
+    exit 1
+fi
+
+key_line=$(awk '{print $1 " " $2}' "$pub_file")
+if [[ -z $key_line ]]; then
+    exit 1
+fi
+
+for _ in 1 2 3 4 5; do
+    if curl -fsS --max-time 5 -X PUT \
+        -H "Metadata-Flavor: Google" \
+        --data-binary "$key_line" \
+        "http://metadata.google.internal/computeMetadata/v1/instance/guest-attributes/hostkeys/ssh-ed25519" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 1
+done
+
+if [[ -w /dev/ttyS0 ]]; then
+    {
+        echo "-----BEGIN SSH HOST KEY KEYS-----"
+        echo "$key_line"
+        echo "-----END SSH HOST KEY KEYS-----"
+    } > /dev/ttyS0 2>/dev/null || true
+fi

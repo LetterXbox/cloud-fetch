@@ -1,0 +1,6 @@
+[Unit]
+Description=Power off the cloud fetch VM when idle
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cloud-fetch-idle

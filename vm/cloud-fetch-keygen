@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+
+rm -f /etc/ssh/ssh_host_*
+ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N "" -q
+chmod 0600 /etc/ssh/ssh_host_ed25519_key
+chmod 0644 /etc/ssh/ssh_host_ed25519_key.pub
+
+rm -f /etc/sudoers.d/google_sudoers
+if id -u fetchops >/dev/null 2>&1; then
+    userdel -rf fetchops >/dev/null 2>&1 || true
+fi

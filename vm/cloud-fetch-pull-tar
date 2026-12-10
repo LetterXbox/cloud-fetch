@@ -1,0 +1,240 @@
+#!/usr/bin/python3 -I
+import errno
+import json
+import os
+import stat
+import sys
+import tarfile
+from pathlib import Path
+
+DEFAULT_ROOT = "/home/runner/work"
+MAX_SPEC_BYTES = 1024 * 1024
+MAX_TOTAL_BYTES = 8 * 1024 * 1024 * 1024
+
+
+def fail(msg, code=2):
+    sys.stderr.write(f"cloud-fetch-pull-tar: {msg}\n")
+    sys.stderr.flush()
+    return code
+
+
+def validate_pattern(raw):
+    if not isinstance(raw, str) or not raw or "\x00" in raw or "\n" in raw or "\r" in raw:
+        raise ValueError("invalid pull pattern")
+    if "[" in raw or "]" in raw:
+        raise ValueError(f"bracket expressions not supported in pull pattern: {raw!r}")
+    if raw.startswith("/") or raw.startswith("\\"):
+        raise ValueError(f"absolute pull pattern not allowed: {raw!r}")
+    parts = Path(raw).parts
+    if not parts or any(p == ".." for p in parts):
+        raise ValueError(f"parent traversal not allowed in pull pattern: {raw!r}")
+    return raw.rstrip("/")
+
+
+def segment_match(pattern, text):
+    pi = 0
+    ti = 0
+    star_pi = -1
+    star_ti = 0
+    plen = len(pattern)
+    tlen = len(text)
+    while ti < tlen:
+        if pi < plen and pattern[pi] == "*":
+            star_pi = pi
+            star_ti = ti
+            pi += 1
+        elif pi < plen and (pattern[pi] == "?" or pattern[pi] == text[ti]):
+            pi += 1
+            ti += 1
+        elif star_pi != -1:
+            pi = star_pi + 1
+            star_ti += 1
+            ti = star_ti
+        else:
+            return False
+    while pi < plen and pattern[pi] == "*":
+        pi += 1
+    return pi == plen
+
+
+def glob_match(pattern, text):
+    if not pattern:
+        return not text
+    if not text:
+        return all(seg == "**" for seg in pattern.split("/"))
+    p_segs = pattern.split("/")
+    t_segs = text.split("/")
+    n = len(t_segs)
+    dp = [False] * (n + 1)
+    dp[0] = True
+    for p_seg in p_segs:
+        if p_seg == "**":
+            for j in range(1, n + 1):
+                dp[j] = dp[j] or dp[j - 1]
+        else:
+            nxt = [False] * (n + 1)
+            for j in range(1, n + 1):
+                if dp[j - 1] and segment_match(p_seg, t_segs[j - 1]):
+                    nxt[j] = True
+            dp = nxt
+    return dp[n]
+
+
+def pattern_matches(rel_posix, patterns):
+    for pat in patterns:
+        trimmed = pat.rstrip("/")
+        if not trimmed:
+            continue
+        if glob_match(trimmed, rel_posix):
+            return True
+        if "*" not in trimmed and "?" not in trimmed and (
+            rel_posix == trimmed or rel_posix.startswith(trimmed + "/")
+        ):
+            return True
+    return False
+
+
+def open_trusted_root(root_path):
+    p = Path(root_path)
+    if not p.is_absolute():
+        raise ValueError("root must be absolute")
+    parts = p.parts[1:]
+    cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for idx, part in enumerate(parts):
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if idx == len(parts) - 1:
+                    os.close(cur_fd)
+                    return None
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+        raise
+
+
+class ExactSizeReader:
+    def __init__(self, fh, expected_size):
+        self.fh = fh
+        self.remaining = expected_size
+
+    def read(self, size=-1):
+        if self.remaining <= 0:
+            return b""
+        to_read = self.remaining if size < 0 else min(size, self.remaining)
+        chunk = self.fh.read(to_read)
+        if not chunk:
+            raise IOError("file shrank while archiving")
+        self.remaining -= len(chunk)
+        return chunk
+
+
+def walk_dir_fd(dir_fd, rel_prefix, patterns, excluded_rel, tar_out, total_counter):
+    names = sorted(os.listdir(dir_fd))
+    for name in names:
+        if name in (".", "..") or "\x00" in name or "/" in name:
+            continue
+        rel = name if not rel_prefix else f"{rel_prefix}/{name}"
+        if rel in excluded_rel:
+            continue
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except OSError as err:
+            if err.errno == errno.ENOENT:
+                continue
+            raise RuntimeError(f"failed lstat on {rel}: {err}")
+        if stat.S_ISLNK(st.st_mode):
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except OSError as err:
+                if err.errno == errno.ENOENT:
+                    continue
+                raise RuntimeError(f"failed opening directory {rel}: {err}")
+            try:
+                walk_dir_fd(sub_fd, rel, patterns, excluded_rel, tar_out, total_counter)
+            finally:
+                os.close(sub_fd)
+        elif stat.S_ISREG(st.st_mode):
+            if not pattern_matches(rel, patterns):
+                continue
+            try:
+                file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except OSError as err:
+                if err.errno == errno.ENOENT:
+                    continue
+                raise RuntimeError(f"failed opening file {rel}: {err}")
+            try:
+                fst = os.fstat(file_fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    continue
+                total_counter[0] += fst.st_size
+                if total_counter[0] > MAX_TOTAL_BYTES:
+                    raise RuntimeError("pulled archive exceeds 8 GiB limit")
+                ti = tarfile.TarInfo(name=rel)
+                ti.size = fst.st_size
+                ti.mode = stat.S_IMODE(fst.st_mode) & 0o644
+                ti.mtime = int(fst.st_mtime)
+                with os.fdopen(file_fd, "rb", closefd=False) as fh:
+                    reader = ExactSizeReader(fh, fst.st_size)
+                    tar_out.addfile(ti, reader)
+            finally:
+                os.close(file_fd)
+
+
+def main():
+    raw = sys.stdin.buffer.read(MAX_SPEC_BYTES + 1)
+    if len(raw) > MAX_SPEC_BYTES:
+        return fail("pull spec too large", 2)
+    try:
+        spec = json.loads(raw.decode("utf-8"))
+    except Exception as err:
+        return fail(f"invalid pull spec JSON: {err}", 2)
+    if not isinstance(spec, dict):
+        return fail("pull spec must be an object", 2)
+
+    root_path = spec.get("root") or DEFAULT_ROOT
+    raw_patterns = spec.get("patterns") or []
+    raw_excluded = spec.get("excludeRelPaths") or []
+    if not isinstance(raw_patterns, list) or not raw_patterns:
+        return fail("patterns must be a non-empty list", 2)
+    if not isinstance(raw_excluded, list):
+        return fail("excludeRelPaths must be a list", 2)
+
+    try:
+        patterns = [validate_pattern(p) for p in raw_patterns]
+        excluded_rel = {p.strip("/") for p in raw_excluded if isinstance(p, str)}
+    except ValueError as err:
+        return fail(str(err), 2)
+
+    try:
+        root_fd = open_trusted_root(root_path)
+    except OSError as err:
+        return fail(f"failed opening trusted work root: {err}", 2)
+
+    if root_fd is None:
+        with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz"):
+            pass
+        return 0
+
+    try:
+        total_counter = [0]
+        with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as tar_out:
+            walk_dir_fd(root_fd, "", patterns, excluded_rel, tar_out, total_counter)
+    except Exception as err:
+        return fail(str(err), 1)
+    finally:
+        os.close(root_fd)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

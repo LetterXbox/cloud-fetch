@@ -1,0 +1,10 @@
+[Unit]
+Description=Generate per-boot SSH host keys and clean temporary bake state
+Before=ssh.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cloud-fetch-keygen
+
+[Install]
+WantedBy=multi-user.target

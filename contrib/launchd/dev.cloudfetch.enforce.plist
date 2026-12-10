@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.cloudfetch.enforce</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/cloud-fetch</string>
+    <string>enforce</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>1800</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/tmp/cloud-fetch-enforce.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/cloud-fetch-enforce.err</string>
+</dict>
+</plist>
