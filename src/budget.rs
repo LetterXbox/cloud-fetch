@@ -3,8 +3,7 @@ use crate::locks::budget_lock;
 use crate::ssh::run_subprocess_with_timeout_cancelable;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use chrono::{DateTime, Utc};
-use chrono_tz::America::Los_Angeles;
+use jiff::{tz::TimeZone, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
@@ -78,14 +77,18 @@ fn is_strict_rfc3339(s: &str) -> bool {
     }
 }
 
+fn la_timezone() -> TimeZone {
+    TimeZone::get("America/Los_Angeles").expect("bundled America/Los_Angeles timezone")
+}
+
 pub fn parse_budget_interval_month(interval: Option<&str>) -> Option<String> {
     let raw = interval?;
     if !is_strict_rfc3339(raw) {
         return None;
     }
-    let dt = DateTime::parse_from_rfc3339(raw).ok()?;
-    let la = dt.with_timezone(&Los_Angeles);
-    Some(la.format("%Y-%m").to_string())
+    let dt: Timestamp = raw.parse().ok()?;
+    let la = dt.to_zoned_datetime(la_timezone());
+    Some(format!("{:04}-{:02}", la.year(), la.month()))
 }
 
 pub fn has_usable_budget_observation(saved: &BudgetSnapshot) -> bool {
@@ -100,7 +103,8 @@ pub fn has_usable_budget_observation(saved: &BudgetSnapshot) -> bool {
 }
 
 pub fn current_la_month() -> String {
-    Utc::now().with_timezone(&Los_Angeles).format("%Y-%m").to_string()
+    let la = Timestamp::now().to_zoned_datetime(la_timezone());
+    format!("{:04}-{:02}", la.year(), la.month())
 }
 
 pub fn spent_fraction(saved: &BudgetSnapshot) -> f64 {
@@ -508,16 +512,15 @@ pub fn enforce_budget_gate(cfg: &Config) -> Result<BudgetSnapshot, (String, i32)
 mod tests {
     use super::*;
     use crate::config::BudgetConfig;
-    use chrono::Datelike;
 
     fn snapshot_for_current_month(cost: f64, budget: f64) -> BudgetSnapshot {
-        let now_la = Utc::now().with_timezone(&Los_Angeles);
+        let now_la = Timestamp::now().to_zoned_datetime(la_timezone());
         BudgetSnapshot {
             pulled_at: Some(now_epoch()),
-            publish_time: Some(Utc::now().to_rfc3339()),
+            publish_time: Some(Timestamp::now().to_string()),
             cost: Some(cost),
             budget: Some(budget),
-            interval: Some(now_la.to_rfc3339()),
+            interval: Some(now_la.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()),
             currency: Some("USD".to_string()),
             project: Some("test-proj".to_string()),
             subscription: None,
@@ -526,7 +529,7 @@ mod tests {
     }
 
     fn snapshot_for_prior_month(cost: f64, budget: f64) -> BudgetSnapshot {
-        let now_la = Utc::now().with_timezone(&Los_Angeles);
+        let now_la = Timestamp::now().to_zoned_datetime(la_timezone());
         let (year, month) = if now_la.month() == 1 {
             (now_la.year() - 1, 12)
         } else {
@@ -534,7 +537,7 @@ mod tests {
         };
         BudgetSnapshot {
             pulled_at: Some(now_epoch()),
-            publish_time: Some(Utc::now().to_rfc3339()),
+            publish_time: Some(Timestamp::now().to_string()),
             cost: Some(cost),
             budget: Some(budget),
             interval: Some(format!("{year:04}-{month:02}-01T08:00:00Z")),
@@ -689,7 +692,12 @@ mod tests {
         };
         snap.project = Some("proj-a".to_string());
         snap.subscription = Some("sub-a".to_string());
-        snap.interval = Some(Utc::now().with_timezone(&Los_Angeles).to_rfc3339());
+        snap.interval = Some(
+            Timestamp::now()
+                .to_zoned_datetime(la_timezone())
+                .strftime("%Y-%m-%dT%H:%M:%S%:z")
+                .to_string(),
+        );
         assert!(has_usable_budget_observation_for_config(&cfg_a, &snap));
 
         cfg_a.project = "proj-b".to_string();

@@ -4,7 +4,7 @@ use crate::proc_unix::{configure_child_session, terminate_process_group};
 use crate::vm_assets::load_vm_assets;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use chrono::{Duration as ChronoDuration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde_json::{json, Value};
@@ -249,7 +249,15 @@ pub fn format_expiring_gce_ssh_key(admin_user: &str, pub_line: &str, ttl_minutes
     }
     let valid = validate_ed25519_wire_key(parts[0], parts[1])
         .ok_or_else(|| "admin ephemeral key is not valid ssh-ed25519".to_string())?;
-    let expire = (Utc::now() + ChronoDuration::minutes(ttl_minutes)).format("%Y-%m-%dT%H:%M:%S+0000");
+    let ttl = SignedDuration::from_secs(
+        ttl_minutes
+            .checked_mul(60)
+            .ok_or_else(|| "invalid ssh key ttl".to_string())?,
+    );
+    let expire = Timestamp::now()
+        .checked_add(ttl)
+        .map_err(|e| format!("invalid ssh key ttl: {e}"))?
+        .strftime("%Y-%m-%dT%H:%M:%S+0000");
     let meta = json!({
         "userName": admin_user,
         "expireOn": expire.to_string(),

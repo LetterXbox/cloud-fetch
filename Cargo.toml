@@ -14,9 +14,8 @@ name = "cloud-fetch"
 path = "src/main.rs"
 
 [dependencies]
-base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-chrono-tz = "0.10"
+base64 = "0.23"
+jiff = { version = "1", features = ["tzdb-bundle-always"] }
 flate2 = "1.0"
 libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }
