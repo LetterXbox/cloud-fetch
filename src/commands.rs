@@ -1148,7 +1148,7 @@ pub fn cmd_enforce(cfg: &Config, args: &[String]) -> Result<i32, (String, i32)> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use jiff::Timestamp;
 
     fn target<'a>(
         managed_by: &'a str,
@@ -1241,7 +1241,7 @@ mod tests {
         let fresh_vm = InstanceInfo {
             name: "cloud-fetch-run-1234-1".to_string(),
             status: "PROVISIONING".to_string(),
-            creation_timestamp: Some(Utc::now().to_rfc3339()),
+            creation_timestamp: Some(Timestamp::now().to_string()),
             ..InstanceInfo::default()
         };
         assert!(should_skip_fresh_provisioning(&cfg, &fresh_vm, true, false));

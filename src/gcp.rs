@@ -12,7 +12,7 @@ use crate::ssh::{
     write_ephemeral_known_hosts,
 };
 use crate::write_stderr_line;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -277,12 +277,12 @@ pub fn parse_instance_json(raw: &str) -> Result<InstanceInfo, String> {
 
 fn elapsed_since_rfc3339(ts: Option<&str>) -> Option<u64> {
     let raw = ts?;
-    let dt = DateTime::parse_from_rfc3339(raw).ok()?;
-    let diff = Utc::now().signed_duration_since(dt.with_timezone(&Utc));
-    if diff.num_seconds() < 0 {
+    let dt: Timestamp = raw.parse().ok()?;
+    let diff = Timestamp::now().duration_since(dt);
+    if diff.as_secs() < 0 {
         Some(0)
     } else {
-        Some(diff.num_seconds() as u64)
+        Some(diff.as_secs() as u64)
     }
 }
 
@@ -1023,7 +1023,7 @@ impl Provider for GcpProvider {
         let bake_id = random_hex(6).map_err(|e| (e, 1))?;
         let attempt_id = random_hex(8).map_err(|e| (e, 1))?;
         let vm_name = format!("cloud-fetch-bake-{bake_id}");
-        let stamp = Utc::now().format("%Y%m%d").to_string();
+        let stamp = Timestamp::now().strftime("%Y%m%d").to_string();
         let candidate_image = format!("cloud-fetch-runner-{stamp}-{}", &bake_id[..6]);
 
         let temp_dir = tempfile::Builder::new()

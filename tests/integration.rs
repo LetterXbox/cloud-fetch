@@ -723,7 +723,7 @@ fn test_r1_regressions_v1_v2_migration_budget_isolation_controller_and_ssh_perms
         publish_time: Some("2026-12-10T00:00:00Z".to_string()),
         cost: Some(120.0),
         budget: Some(100.0),
-        interval: Some(chrono::Utc::now().to_rfc3339()),
+        interval: Some(jiff::Timestamp::now().to_string()),
         currency: Some("USD".to_string()),
         project: Some("proj-a".to_string()),
         subscription: Some("sub-a".to_string()),
