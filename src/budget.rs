@@ -3,7 +3,7 @@ use crate::locks::budget_lock;
 use crate::ssh::run_subprocess_with_timeout_cancelable;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use jiff::{tz::TimeZone, Timestamp};
+use jiff::{tz::{TimeZone, TimeZoneDatabase}, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
@@ -78,7 +78,9 @@ fn is_strict_rfc3339(s: &str) -> bool {
 }
 
 fn la_timezone() -> TimeZone {
-    TimeZone::get("America/Los_Angeles").expect("bundled America/Los_Angeles timezone")
+    TimeZoneDatabase::bundled()
+        .get("America/Los_Angeles")
+        .expect("bundled America/Los_Angeles timezone")
 }
 
 pub fn parse_budget_interval_month(interval: Option<&str>) -> Option<String> {
