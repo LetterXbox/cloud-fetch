@@ -87,8 +87,8 @@ apt-get install -y -qq --no-install-recommends \
 dl_dir=$(mktemp -d /var/tmp/cloud-fetch-dl.XXXXXX)
 trap 'rm -rf "$dl_dir"' EXIT
 
-UV_VERSION="0.13.9"
-UV_SHA256="a7fbaff2b9a271d85c1bdb540941090fd1ce011797b4abeb48e4dcd39c2471d5"
+UV_VERSION="0.14.0"
+UV_SHA256="5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9"
 curl -fsSL -o "$dl_dir/uv.tar.gz" \
     "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz"
 echo "${UV_SHA256}  ${dl_dir}/uv.tar.gz" | sha256sum -c -
@@ -96,8 +96,8 @@ tar -xzf "$dl_dir/uv.tar.gz" -C "$dl_dir"
 install -o root -g root -m 0755 "$dl_dir/uv-x86_64-unknown-linux-gnu/uv" /usr/local/bin/uv
 install -o root -g root -m 0755 "$dl_dir/uv-x86_64-unknown-linux-gnu/uvx" /usr/local/bin/uvx
 
-NODE_VERSION="22.23.5"
-NODE_SHA256="cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8"
+NODE_VERSION="22.24.0"
+NODE_SHA256="d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2"
 curl -fsSL -o "$dl_dir/node.tar.xz" \
     "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz"
 echo "${NODE_SHA256}  ${dl_dir}/node.tar.xz" | sha256sum -c -
