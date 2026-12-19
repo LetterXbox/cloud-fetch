@@ -47,7 +47,7 @@ Build the hardened Debian 13 runner image in your GCP project:
 cloud-fetch bake-image
 ```
 
-`bake-image` creates a temporary Spot VM from `debian-cloud/debian-13` and runs the embedded `vm/bake.sh` script to install Python 3, `uv` 0.13.9, Node.js 22.23.5, `poppler-utils`, `jq`, and the guest helper units. It then captures a project image named `cloud-fetch-runner-<YYYYMMDD>-<id>` and boots a disposable smoke VM to verify out-of-band host-key pinning and `cloud-fetch-exec`. After the smoke test passes, `bake-image` updates `imageName` in `config.json`, deletes both temporary VMs, retires the previous `cloud-fetch`-managed image, and prints `image ready: <image-name>`.
+`bake-image` creates a temporary Spot VM from `debian-cloud/debian-13` and runs the embedded `vm/bake.sh` script to install Python 3, `uv` 0.14.0, Node.js 22.24.0, `poppler-utils`, `jq`, and the guest helper units. It then captures a project image named `cloud-fetch-runner-<YYYYMMDD>-<id>` and boots a disposable smoke VM to verify out-of-band host-key pinning and `cloud-fetch-exec`. After the smoke test passes, `bake-image` updates `imageName` in `config.json`, deletes both temporary VMs, retires the previous `cloud-fetch`-managed image, and prints `image ready: <image-name>`.
 
 Because `cloud-fetch` embeds the `vm/` scripts at compile time, `bake-image` works from the installed binary without keeping the source tree around. Set `CLOUD_FETCH_VM_DIR` to override the embedded scripts with a local directory during development.
 
